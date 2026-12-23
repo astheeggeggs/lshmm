@@ -141,3 +141,39 @@ def test_open_file_and_bad_inputs(bam):
         lshmm.fragments_from_alignments(bam, "chr1", [5], [("A", "AT")])
     with pytest.raises(ValueError, match="pair of alleles"):
         lshmm.fragments_from_alignments(bam, "chr1", [5, 10], ALLELES[:1])
+
+
+def test_overlapping_reads_of_a_pair_count_once(tmp_path):
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 40}]}
+    )
+    # Both reads cover positions 5 and 10. They agree at 5 and differ at 10.
+    reads = [
+        make_read(
+            header,
+            "pair",
+            0,
+            mutate(REFERENCE[0:12], 0, {5: "G", 10: "T"}),
+            "12M",
+            0x1 | 0x40,
+            quality=20,
+        ),
+        make_read(
+            header,
+            "pair",
+            2,
+            mutate(REFERENCE[2:22], 2, {5: "G", 20: "A"}),
+            "20M",
+            0x1 | 0x80,
+            quality=30,
+        ),
+    ]
+    path = str(tmp_path / "overlap.bam")
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        for read in reads:
+            out.write(read)
+    pysam.index(path)
+    ((sites, lik),) = lshmm.fragments_from_alignments(path, "chr1", POSITIONS, ALLELES)
+    e = 10**-3
+    assert sites.tolist() == [0, 2]
+    assert np.allclose(lik, [[e / 3, 1 - e]] * 2)

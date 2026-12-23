@@ -4,11 +4,18 @@ Read fragments for phase_impute_reads from an alignment file (BAM or CRAM).
 This needs pysam, which is not installed with lshmm.
 """
 
+import bisect
+
 import numpy as np
 
 # Flags of alignments which are left out: unmapped, secondary, failing quality
 # checks, duplicate, and supplementary.
 EXCLUDED_FLAGS = 0x4 | 0x100 | 0x200 | 0x400 | 0x800
+
+# CIGAR operations: M, = and X; I and S; D and N.
+_MATCH = (0, 7, 8)
+_QUERY_ONLY = (1, 4)
+_REFERENCE_ONLY = (2, 3)
 
 
 def base_likelihoods(base, quality, alleles):
@@ -37,9 +44,16 @@ def fragments_from_alignments(
     Return the fragments which cover the given sites, as taken by phase_impute_reads.
 
     A fragment is all the alignments with one read name, so the two reads of a pair
-    make one fragment. Where they overlap, both bases are used. Alignments which are
-    unmapped, secondary, supplementary, duplicates, or fail quality checks are
-    left out, as are bases which are neither allele of the site.
+    make one fragment. Where the two reads overlap they are not independent, as both
+    are read from one molecule: if they show the same base it is used once, with
+    the higher of the two qualities, and if they differ the site is left out of the
+    fragment. Alignments which are unmapped, secondary, supplementary, duplicates,
+    or fail quality checks are left out, as are bases which are neither allele of
+    the site.
+
+    Base qualities are used as given. Near indels they overstate the evidence, which
+    gives false heterozygotes, so it is best to adjust them first, for example
+    with `samtools calmd -Ar` (base alignment quality).
 
     Only single nucleotide variants with two alleles are supported.
 
@@ -78,45 +92,60 @@ def fragments_from_alignments(
 
     opened = isinstance(alignments, (str, bytes)) or hasattr(alignments, "__fspath__")
     file = pysam.AlignmentFile(alignments) if opened else alignments
-    starts = positions - 1  # From 0, as in pysam.
+    starts = [int(p) - 1 for p in positions]  # From 0, as in pysam.
+    num_sites = len(starts)
     by_name = {}
     try:
-        for read in file.fetch(contig, int(starts[0]), int(starts[-1]) + 1):
+        for read in file.fetch(contig, starts[0], starts[-1] + 1):
             if read.flag & EXCLUDED_FLAGS or read.mapping_quality < min_mapping_quality:
                 continue
-            first, last = np.searchsorted(
-                starts, [read.reference_start, read.reference_end]
-            )
-            if first == last:
+            ref = read.reference_start
+            site = bisect.bisect_left(starts, ref)
+            if site == num_sites or starts[site] >= read.reference_end:
                 continue
             sequence = read.query_sequence
-            qualities = read.query_qualities
             if sequence is None:
                 continue
-            pairs = np.array(read.get_aligned_pairs(matches_only=True))
-            for site in range(first, last):
-                i = np.searchsorted(pairs[:, 1], starts[site])
-                if i == len(pairs) or pairs[i, 1] != starts[site]:
-                    continue  # The site is in a deletion or a skipped region.
-                offset = pairs[i, 0]
-                quality = 30 if qualities is None else qualities[offset]
-                if quality < min_base_quality:
-                    continue
-                lik = base_likelihoods(sequence[offset].upper(), quality, alleles[site])
-                if lik is None:
-                    continue
-                observed = by_name.setdefault(read.query_name, {})
-                if site in observed:
-                    lik = [a * b for a, b in zip(observed[site], lik)]
-                observed[site] = lik
+            qualities = read.query_qualities
+            query = 0
+            observed = None
+            # Walk along the alignment and the sites together.
+            for operation, length in read.cigartuples:
+                if operation in _MATCH:
+                    while site < num_sites and starts[site] < ref + length:
+                        offset = query + starts[site] - ref
+                        quality = 30 if qualities is None else qualities[offset]
+                        base = sequence[offset].upper()
+                        if quality >= min_base_quality and base in alleles[site]:
+                            if observed is None:
+                                observed = by_name.setdefault(read.query_name, {})
+                            if site not in observed:
+                                observed[site] = (base, quality)
+                            elif observed[site] is not None:
+                                # The other read of the pair covers this site too.
+                                if observed[site][0] != base:
+                                    observed[site] = None
+                                elif quality > observed[site][1]:
+                                    observed[site] = (base, quality)
+                        site += 1
+                    ref += length
+                    query += length
+                elif operation in _QUERY_ONLY:
+                    query += length
+                elif operation in _REFERENCE_ONLY:
+                    ref += length
+                    # Sites in a deletion or a skipped region are not covered.
+                    site = bisect.bisect_left(starts, ref, site)
     finally:
         if opened:
             file.close()
 
     fragments = []
     for name, observed in by_name.items():
-        sites = np.array(sorted(observed))
-        lik = np.array([observed[site] for site in sites])
+        sites = np.array(sorted(j for j in observed if observed[j] is not None))
+        if len(sites) == 0:
+            continue
+        lik = np.array([base_likelihoods(*observed[j], alleles[j]) for j in sites])
         fragments.append((sites[0], name, sites, lik))
     fragments.sort(key=lambda fragment: fragment[:2])
     result = [(sites, lik) for _, _, sites, lik in fragments]

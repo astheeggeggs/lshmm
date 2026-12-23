@@ -1,6 +1,7 @@
 """Test phasing and imputation from reads against a sum over labels and pairs of haplotypes."""
 
 import itertools
+import sys
 
 import numpy as np
 import pytest
@@ -268,6 +269,105 @@ def test_defaults_are_close_to_exact(seed):
             rtol=0,
             atol=2e-3,
         )
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_block_size_does_not_change_the_result(seed, monkeypatch):
+    H, fragments, r, mu = get_read_example(seed)
+    m = H.shape[0]
+    pairs = [(0, 1), (2, 13), (5, m - 1), (m - 2, m - 1)]
+    smoother = sys.modules["lshmm.phase_impute_reads"]._Smoother
+    results = []
+    for size in [3, 1000]:
+        monkeypatch.setattr(smoother, "block_size", size)
+        results.append(lshmm.phase_impute_reads(H, fragments, r, mu, pairs=pairs))
+    a, b = results
+    assert np.array_equal(a.allele_probabilities, b.allele_probabilities)
+    for pair in pairs:
+        assert np.array_equal(a.pair_probabilities[pair], b.pair_probabilities[pair])
+    assert a.log_likelihood == b.log_likelihood
+    assert (a.max_rank, a.max_labellings, a.num_skipped) == (
+        b.max_rank,
+        b.max_labellings,
+        b.num_skipped,
+    )
+
+
+def get_scaffold_example(seed):
+    rng = np.random.default_rng(seed)
+    H = rng.integers(0, 2, size=(8, 5)).astype(np.int8)
+    scaffold = np.full((2, 8), core.MISSING, dtype=np.int8)
+    scaffold[:, [0, 3, 4, 7]] = [[0, 1, 1, 0], [1, 0, 1, 1]]
+    fragments = []
+    for _ in range(5):
+        start = rng.integers(0, 6)
+        sites = np.arange(start, start + 3)
+        fragments.append((sites, rng.uniform(0.05, 0.95, size=(3, 2))))
+    return H, scaffold, fragments
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_scaffold_switch_error_matches_brute_force(seed):
+    H, scaffold, fragments = get_scaffold_example(seed)
+    s = 0.2
+    e = (1 - np.sqrt(1 - 2 * s)) / 2
+    # Genotypes at all the scaffold sites, the phase at the first heterozygous site,
+    # and a read of the first scaffold haplotype over each pair of heterozygous sites.
+    W = np.ones((8, 2, 2))
+    W[0] = [[0, 1], [0, 0]]
+    W[[3, 7]] = [[0, 1], [1, 0]]
+    W[4] = [[0, 0], [0, 1]]
+    links = [
+        (np.array([0, 3]), np.array([[1 - e, e], [e, 1 - e]])),
+        (np.array([3, 7]), np.array([[e, 1 - e], [1 - e, e]])),
+    ]
+    pairs = [(0, 7), (1, 5)]
+    expected_ll, expected_gp, expected_tables, expected_hp = brute_force(
+        H, links + fragments, np.full(8, 0.1), 0.02, pairs, site_likelihoods=W
+    )
+    result = lshmm.phase_impute_reads(
+        H,
+        fragments,
+        0.1,
+        0.02,
+        pairs=pairs,
+        scaffold=scaffold,
+        scaffold_switch_error=s,
+        candidate_threshold=0,
+        max_rank=None,
+        beam=None,
+        min_weight=0,
+        max_open=None,
+    )
+    assert np.allclose(result.genotype_probabilities, expected_gp)
+    for pair in pairs:
+        assert np.allclose(result.pair_probabilities[pair], expected_tables[pair])
+    assert np.allclose(result.haplotype_probabilities, expected_hp)
+    assert np.isclose(result.log_likelihood, expected_ll)
+    assert result.num_linking <= len(fragments)
+
+
+def test_scaffold_switch_error_allows_for_a_wrong_scaffold():
+    # Two panel haplotypes that differ at every site. The scaffold has the phase of
+    # its last site wrong: only an error in the scaffold or two mutations explain it.
+    H = np.array([[0, 1]] * 6, dtype=np.int8)
+    scaffold = np.array([[0, 0, 0, 0, 0, 1], [1, 1, 1, 1, 1, 0]], dtype=np.int8)
+    certain = lshmm.phase_impute_reads(H, [], 1e-3, 1e-4, scaffold=scaffold)
+    assert np.allclose(certain.alt_on_first_probability()[-1], 1)
+    allowed = lshmm.phase_impute_reads(
+        H, [], 1e-3, 1e-4, scaffold=scaffold, scaffold_switch_error=0.01
+    )
+    assert np.allclose(allowed.genotype_probabilities[:, 1], 1)
+    first = allowed.alt_on_first_probability()
+    assert np.all(first[:5] < 1e-6)
+    assert first[-1] < 0.05
+    # With no errors allowed for in the limit, the two agree.
+    small = lshmm.phase_impute_reads(
+        H, [], 1e-3, 1e-4, scaffold=scaffold, scaffold_switch_error=1e-12
+    )
+    assert np.allclose(
+        small.haplotype_probabilities, certain.haplotype_probabilities, atol=1e-5
+    )
 
 
 def test_bad_inputs():
