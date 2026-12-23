@@ -178,13 +178,15 @@ class TestCopy:
     def test_against_transition_matrices(self, h):
         H, position = simulate(1, num_individuals=4)
         H, position = H[:25], position[:25] / 100
+        H[[2, 3, 10, 11, 12, 22, 23, 24]] = 0  # Nothing differs at these.
         prior = np.random.default_rng(1).dirichlet(np.ones(len(TIMES)))
         states = np.array([k for k in range(8) if k // 2 != h // 2])
         before = np.array([0, 4, 4, 20, 25])
         posterior = np.zeros((len(before), len(states)))
         times = np.zeros((len(before), len(TIMES)))
         distance = np.diff(position, prepend=position[0])
-        module._copy(H, distance, h, states, prior, 1e-2, before, posterior, times)
+        stay = np.exp(-2 * distance[:, np.newaxis] * TIMES)
+        module._copy(H, stay, h, states, prior, 1e-2, before, posterior, times)
         for i, j in enumerate(before):
             c, t = copying_posterior(H, position, h, j, prior, 1e-2)
             np.testing.assert_allclose(posterior[i], c[states], atol=1e-5)

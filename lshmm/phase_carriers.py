@@ -226,31 +226,81 @@ def _find_neighbours(words, first_site, first_word, m, h, num_neighbours, is_cho
 _find_neighbours = jit.numba_njit(_find_neighbours)
 
 
-def _copy(S, distance, h, states, prior, mu, before, posterior, times):
+def _is_informative(S, h, states):
+    """Return whether any of the states differs from haplotype h at each site."""
+    result = np.zeros(len(S), dtype=np.bool_)
+    for j in range(len(S)):
+        a = S[j, h]
+        for k in states:
+            if S[j, k] != a:
+                result[j] = True
+                break
+    return result
+
+
+_is_informative = jit.numba_njit(_is_informative)
+
+
+def _apply(f, a, b, out):
+    """Set out[t] to a[t] * f[t] + b[t], where out can be f."""
+    for t in range(len(f)):
+        x, y = np.float32(a[t]), np.float32(b[t])
+        for k in range(f.shape[1]):
+            out[t, k] = f[t, k] * x + y
+
+
+_apply = jit.numba_njit(_apply)
+
+
+def _emit(f, e, total):
+    """Multiply by the emission probabilities and normalise, and update the totals."""
+    for t in range(len(f)):
+        s = np.float32(0)
+        for k in range(f.shape[1]):
+            f[t, k] *= e[k]
+            s += f[t, k]
+        total[t] = s
+    scale = 1 / np.sum(total)
+    total *= scale
+    for t in range(len(f)):
+        for k in range(f.shape[1]):
+            f[t, k] *= np.float32(scale)
+
+
+# Changing the order of the sums makes this several times faster.
+_emit = jit.numba_njit(_emit, fastmath=True)
+
+
+def _copy(S, stay, h, states, prior, mu, before, posterior, times):
     """
     Run the forwards and backwards algorithms for haplotype h, copying from those in states.
+
+    stay[j, t] is the probability of no recombination in the interval before site j, with T
+    in class t.
 
     For each of a list of places along the scaffold, fill in the posterior probabilities of
     the haplotypes copied and of the classes of T. Place i is just before the scaffold
     site before[i]. These must be in increasing order.
+
+    At most sites none of the states differs from h, because most variants are rare. The
+    emission is then the same for all states, and the update is of the form x -> a * x + b,
+    where a and b depend only on the class of T. These are combined, and only
+    applied to all states at the next site where some differ, or the next place.
     """
     m, n = S.shape
     num_states, num_times = len(states), len(TIMES)
     num_places = len(before)
-    arrive = prior * TIMES
     # A new state after a recombination, of which there are more with older ancestors.
-    arrive = (arrive / np.sum(arrive) / (n - 2)).astype(np.float32)
-    H = np.zeros((m, num_states), dtype=np.int8)
-    for j in range(m):
-        for k in range(num_states):
-            H[j, k] = S[j, states[k]]
-    stay = np.zeros((m, num_times), dtype=np.float32)
-    for j in range(m):
-        for t in range(num_times):
-            stay[j, t] = np.exp(-2 * TIMES[t] * distance[j])
+    arrive = prior * TIMES
+    arrive = arrive / np.sum(arrive) / (n - 2)
+    is_informative = _is_informative(S, h, states)
     match = np.float32(1 - mu)
     mismatch = np.float32(mu)
     e = np.zeros(num_states, dtype=np.float32)
+    a = np.ones(num_times)
+    b = np.zeros(num_times)
+    # The sum over the haplotypes for each class of T.
+    total = prior.copy()
 
     f = np.zeros((num_times, num_states), dtype=np.float32)
     for t in range(num_times):
@@ -259,41 +309,41 @@ def _copy(S, distance, h, states, prior, mu, before, posterior, times):
     i = 0
     for j in range(m + 1):
         while i < num_places and before[i] == j:
-            F[i] = f
+            _apply(f, a, b, F[i])
             i += 1
         if j == m or i == num_places:
             break
-        a = S[j, h]
-        for k in range(num_states):
-            e[k] = match if H[j, k] == a else mismatch
-        moved = np.float32(0)
+        moved = 0.0
         for t in range(num_times):
-            total = np.float32(0)
-            for k in range(num_states):
-                total += f[t, k]
-            moved += total * (1 - stay[j, t])
-        total = np.float32(0)
+            moved += total[t] * (1 - stay[j, t])
         for t in range(num_times):
-            x = stay[j, t]
             y = moved * arrive[t]
+            a[t] *= stay[j, t]
+            b[t] = b[t] * stay[j, t] + y
+            total[t] = total[t] * stay[j, t] + num_states * y
+        if is_informative[j]:
             for k in range(num_states):
-                v = (f[t, k] * x + y) * e[k]
-                f[t, k] = v
-                total += v
-        scale = 1 / total
-        for t in range(num_times):
-            for k in range(num_states):
-                f[t, k] *= scale
+                e[k] = match if S[j, states[k]] == S[j, h] else mismatch
+            _apply(f, a, b, f)
+            _emit(f, e, total)
+            a[:] = 1
+            b[:] = 0
 
-    b = np.ones((num_times, num_states), dtype=np.float32)
+    # From here, f is the backwards variable.
+    f[:] = 1
+    a[:] = 1
+    b[:] = 0
+    total[:] = num_states
+    x = np.zeros((num_times, num_states), dtype=np.float32)
     i = num_places - 1
     for j in range(m, -1, -1):
         while i >= 0 and before[i] == j:
+            _apply(f, a, b, x)
             total_all = 0.0
             for t in range(num_times):
                 total_time = 0.0
                 for k in range(num_states):
-                    v = np.float64(F[i, t, k]) * b[t, k]
+                    v = np.float64(F[i, t, k]) * x[t, k]
                     total_time += v
                     posterior[i, k] += v
                 times[i, t] = total_time
@@ -303,37 +353,29 @@ def _copy(S, distance, h, states, prior, mu, before, posterior, times):
             i -= 1
         if j == 0 or i < 0:
             break
-        a = S[j - 1, h]
-        for k in range(num_states):
-            e[k] = match if H[j - 1, k] == a else mismatch
-        moved = np.float32(0)
-        for t in range(num_times):
-            total = np.float32(0)
+        if is_informative[j - 1]:
             for k in range(num_states):
-                b[t, k] *= e[k]
-                total += b[t, k]
-            moved += total * arrive[t]
-        largest = np.float32(0)
+                e[k] = match if S[j - 1, states[k]] == S[j - 1, h] else mismatch
+            _apply(f, a, b, f)
+            _emit(f, e, total)
+            a[:] = 1
+            b[:] = 0
+        moved = 0.0
         for t in range(num_times):
-            x = stay[j - 1, t]
-            y = (1 - x) * moved
-            for k in range(num_states):
-                v = b[t, k] * x + y
-                b[t, k] = v
-                largest = max(largest, v)
-        scale = 1 / largest
+            moved += total[t] * arrive[t]
         for t in range(num_times):
-            for k in range(num_states):
-                b[t, k] *= scale
+            y = moved * (1 - stay[j - 1, t])
+            a[t] *= stay[j - 1, t]
+            b[t] = b[t] * stay[j - 1, t] + y
+            total[t] = total[t] * stay[j - 1, t] + num_states * y
 
 
-# Changing the order of the sums makes this several times faster.
 _copy = jit.numba_njit(_copy, fastmath=True)
 
 
 def _copy_all(
     S,
-    distance,
+    stay,
     packed,
     num_neighbours,
     prior,
@@ -379,7 +421,7 @@ def _copy_all(
         where[states] = np.arange(len(states))
         posterior = np.zeros((len(own), len(states)))
         own_times = np.zeros((len(own), len(TIMES)))
-        _copy(S, distance, h, states, prior, mu, before[own], posterior, own_times)
+        _copy(S, stay, h, states, prior, mu, before[own], posterior, own_times)
         for q in range(len(own)):
             c = own[q]
             start, end = first_carrier[site[c]], first_carrier[site[c] + 1]
@@ -484,6 +526,7 @@ def _phase_round(S, position, rare, rare_position, settings):
     num_variants, num_individuals = rare.shape
     S = np.ascontiguousarray(S)
     distance = np.diff(position, prepend=position[0])
+    stay = np.exp(-2 * distance[:, np.newaxis] * TIMES)
     grid = np.arange(position[0] + grid_spacing / 2, position[-1], grid_spacing)
     grid = np.unique(np.searchsorted(position, grid))
     if len(grid) == 0:
@@ -505,7 +548,7 @@ def _phase_round(S, position, rare, rare_position, settings):
     def run(prior, haplotypes):
         _copy_all(
             S,
-            distance,
+            stay,
             packed,
             num_neighbours,
             prior,
