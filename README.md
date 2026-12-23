@@ -117,4 +117,13 @@ result = lshmm.phase_carriers(genotypes, scaffold, genetic_position, fragments=f
 
 The evidence from reads is combined with that from the other carriers, for all of them together. `trans_probability` also takes account of reads that connect the two sites directly. Individuals without reads can have `None`.
 
+The scaffold has errors too, and each switch in its phase between two variants changes whether they are on the same haplotype. `scaffold_switches` estimates how likely these are at each heterozygote, which makes the probabilities for pairs of variants more reliable.
+
+```python
+switches = lshmm.scaffold_switches(scaffold, genetic_position, fragments=fragments)
+result.trans_probability(individual, site_1, site_2, switches=switches)
+```
+
+Its probabilities were fitted to trios phased by SHAPEIT5 in a cohort of about 2,000, and could be off for other scaffolds.
+
 It is made for cohorts of thousands of individuals: the longest matches to each haplotype are found with a PBWT, and it only copies from each where they match. Variants with any number of carriers can be phased, but those with a frequency of 1% or more are better left in the scaffold, phased by a method for common variants. Only biallelic sites and unrelated individuals are supported.

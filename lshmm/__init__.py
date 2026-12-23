@@ -14,3 +14,4 @@ from .phase_impute_reads import (
 from .phase_impute_ts import phase_impute_ts
 from .read_links import HetFragments, het_fragments, het_fragments_from_alignments
 from .reads import fragments_from_alignments
+from .scaffold_switches import ScaffoldSwitchesResult, scaffold_switches
