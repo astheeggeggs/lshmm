@@ -306,69 +306,33 @@ def get_scaffold_example(seed):
     return H, scaffold, fragments
 
 
-def brute_force_scaffold(H, fragments, r, mu, scaffold, switch, flip, pairs):
-    """
-    The same as brute_force with a scaffold whose phase has errors: a sum over which
-    haplotype of the individual the first scaffold haplotype is at each
-    heterozygous site of the scaffold, starting with the first.
-    """
-    m = H.shape[0]
-    typed = np.flatnonzero(scaffold[0] != core.MISSING)
-    hets = typed[scaffold[0, typed] != scaffold[1, typed]]
-    total, gp, hp = 0, 0, 0
-    tables = {pair: 0 for pair in pairs}
-    for labels in itertools.product([0, 1], repeat=len(hets) - 1):
-        labels = (0,) + labels
-        changes = int(np.sum(np.diff(labels) != 0))
-        prior = switch**changes * (1 - switch) ** (len(hets) - 1 - changes)
-        W = np.ones((m, 2, 2))
-        for j in typed:
-            W[j] = 0
-            W[j, scaffold[0, j], scaffold[1, j]] = W[
-                j, scaffold[1, j], scaffold[0, j]
-            ] = 1
-        for j, label in zip(hets, labels):
-            lik = np.where(scaffold[0, j] == np.arange(2), 1 - flip, flip)
-            W[j] *= lik[:, np.newaxis] if label == 0 else lik[np.newaxis, :]
-        if prior == 0 or not np.any(W.reshape(m, 4).sum(axis=1) > 0):
-            continue
-        ll, gp_one, tables_one, hp_one = brute_force(
-            H, fragments, r, mu, pairs, site_likelihoods=W
-        )
-        weight = prior * 10**ll
-        if not weight > 0:
-            continue
-        total += weight
-        gp = gp + weight * gp_one
-        hp = hp + weight * hp_one
-        for pair in pairs:
-            tables[pair] = tables[pair] + weight * tables_one[pair]
-    return (
-        np.log10(total),
-        gp / total,
-        {pair: table / total for pair, table in tables.items()},
-        hp / total,
-    )
-
-
 @pytest.mark.parametrize("seed", range(4))
-@pytest.mark.parametrize("switch, flip", [(0.2, 0), (0, 0.15), (0.1, 0.05)])
-def test_scaffold_errors_match_brute_force(seed, switch, flip):
+def test_scaffold_switch_error_matches_brute_force(seed):
     H, scaffold, fragments = get_scaffold_example(seed)
-    pairs = [(0, 7), (1, 5), (3, 4)]
-    r = np.full(8, 0.1)
-    expected_ll, expected_gp, expected_tables, expected_hp = brute_force_scaffold(
-        H, fragments, r, 0.02, scaffold, switch, flip, pairs
+    s = 0.2
+    e = (1 - np.sqrt(1 - 2 * s)) / 2
+    # Genotypes at all the scaffold sites, the phase at the first heterozygous site,
+    # and a read of the first scaffold haplotype over each pair of heterozygous sites.
+    W = np.ones((8, 2, 2))
+    W[0] = [[0, 1], [0, 0]]
+    W[[3, 7]] = [[0, 1], [1, 0]]
+    W[4] = [[0, 0], [0, 1]]
+    links = [
+        (np.array([0, 3]), np.array([[1 - e, e], [e, 1 - e]])),
+        (np.array([3, 7]), np.array([[e, 1 - e], [1 - e, e]])),
+    ]
+    pairs = [(0, 7), (1, 5)]
+    expected_ll, expected_gp, expected_tables, expected_hp = brute_force(
+        H, links + fragments, np.full(8, 0.1), 0.02, pairs, site_likelihoods=W
     )
     result = lshmm.phase_impute_reads(
         H,
         fragments,
-        r,
+        0.1,
         0.02,
         pairs=pairs,
         scaffold=scaffold,
-        scaffold_switch_error=switch,
-        scaffold_flip_error=flip,
+        scaffold_switch_error=s,
         candidate_threshold=0,
         max_rank=None,
         beam=None,
@@ -381,24 +345,6 @@ def test_scaffold_errors_match_brute_force(seed, switch, flip):
     assert np.allclose(result.haplotype_probabilities, expected_hp)
     assert np.isclose(result.log_likelihood, expected_ll)
     assert result.num_linking <= len(fragments)
-
-
-def test_scaffold_flip_error_allows_for_one_wrong_site():
-    # Two panel haplotypes that differ at every site. The scaffold has the phase of
-    # one site in the middle wrong.
-    H = np.array([[0, 1]] * 7, dtype=np.int8)
-    scaffold = np.array([[0, 0, 0, 1, 0, 0, 0], [1, 1, 1, 0, 1, 1, 1]], dtype=np.int8)
-    result = lshmm.phase_impute_reads(
-        H, [], 1e-3, 1e-4, scaffold=scaffold, scaffold_flip_error=0.01, pairs=[(2, 3)]
-    )
-    assert np.allclose(result.genotype_probabilities[:, 1], 1)
-    assert np.all(result.alt_on_first_probability() < 0.01)
-    assert result.trans_probability(2, 3) < 0.01
-    # A switch error alone needs two errors to explain it.
-    switched = lshmm.phase_impute_reads(
-        H, [], 1e-3, 1e-4, scaffold=scaffold, scaffold_switch_error=0.01, pairs=[(2, 3)]
-    )
-    assert result.trans_probability(2, 3) < switched.trans_probability(2, 3)
 
 
 def test_scaffold_switch_error_allows_for_a_wrong_scaffold():

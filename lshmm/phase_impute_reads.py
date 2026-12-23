@@ -152,11 +152,13 @@ def genotype_likelihoods(num_sites, fragments):
     return W
 
 
-def scaffold_tables(scaffold, phased=True):
+def scaffold_tables(scaffold, switch_error=0.0):
     """
     Return the site likelihoods, of size (m, 2, 2), for phased haplotypes of size (2, m),
-    with MISSING at the sites which are not in the scaffold. If phased is False they
-    stand for the genotypes of the scaffold only.
+    with MISSING at the sites which are not in the scaffold.
+
+    With a switch error above zero, only the first heterozygous site keeps its phase
+    here. The phase of the others comes from scaffold_links.
     """
     scaffold = np.asarray(scaffold)
     if scaffold.ndim != 2 or scaffold.shape[0] != 2:
@@ -170,9 +172,32 @@ def scaffold_tables(scaffold, phased=True):
     sites = np.flatnonzero(typed[0])
     W[sites] = 0
     W[sites, scaffold[0, sites], scaffold[1, sites]] = 1
-    if not phased:
-        W[sites, scaffold[1, sites], scaffold[0, sites]] = 1
+    if switch_error > 0:
+        hets = sites[scaffold[0, sites] != scaffold[1, sites]]
+        W[hets[1:]] = [[0, 1], [1, 0]]
     return W
+
+
+def scaffold_links(scaffold, switch_error):
+    """
+    Return fragments which stand for the phase of a scaffold whose phase between
+    one heterozygous site and the next is wrong with probability `switch_error`,
+    independently for each such pair of sites.
+
+    There is one fragment for each pair of consecutive heterozygous sites. It reads
+    the alleles of the first scaffold haplotype at both sites, each with an error
+    e such that 2e(1 - e) is the switch error.
+    """
+    if not 0 < switch_error <= 0.5:
+        raise ValueError("Switch error of the scaffold must be in (0, 0.5].")
+    scaffold = np.asarray(scaffold)
+    hets = np.flatnonzero((scaffold[0] != scaffold[1]) & (scaffold[0] != core.MISSING))
+    e = (1 - np.sqrt(1 - 2 * switch_error)) / 2
+    links = []
+    for j, k in zip(hets[:-1], hets[1:]):
+        lik = np.where(scaffold[0, [j, k]][:, None] == [0, 1], 1 - e, e)
+        links.append((np.array([j, k]), lik))
+    return links
 
 
 def genotype_tables(query):
@@ -189,11 +214,6 @@ def genotype_tables(query):
     ]:
         W[g == value] = table
     return W
-
-
-# The label which says which haplotype of the individual the first haplotype of the
-# scaffold is. The fragments are numbered from 0.
-SCAFFOLD = -1
 
 
 class _Smoother:
@@ -213,7 +233,7 @@ class _Smoother:
         beam,
         min_weight,
         max_open,
-        orientation=None,
+        num_forced=0,
     ):
         self.H1 = np.asarray(H) == 1
         self.m, self.n = self.H1.shape
@@ -234,70 +254,39 @@ class _Smoother:
         for f, (sites, lik) in enumerate(fragments):
             sites = np.asarray(sites, dtype=int)
             lik = np.asarray(lik, dtype=float)
-            is_cand = candidates[sites]
+            # The first num_forced fragments always keep their label.
+            is_cand = candidates[sites] | (f < num_forced)
             if np.sum(is_cand) >= 2:
-                linking.append((sites[is_cand][0], f))
+                linking.append((sites[is_cand][0], f >= num_forced, f))
             else:
                 is_cand = np.zeros(len(sites), dtype=bool)
             for j, l in zip(sites[~is_cand], lik[~is_cand]):
                 self.W0[j] *= 0.5 * (l[:, None] + l[None, :])
         # Cap the number of open fragments: the rest go back to genotype likelihoods.
         open_until = []
-        for start, f in sorted(linking):
+        for start, capped, f in sorted(linking):
             sites, lik = fragments[f]
             sites = np.asarray(sites, dtype=int)
             lik = np.asarray(lik, dtype=float)
-            is_cand = candidates[sites]
+            is_cand = candidates[sites] | (f < num_forced)
             open_until = [e for e in open_until if e >= start]
-            if max_open is not None and len(open_until) >= max_open:
+            if capped and max_open is not None and len(open_until) >= max_open:
                 for j, l in zip(sites[is_cand], lik[is_cand]):
                     self.W0[j] *= 0.5 * (l[:, None] + l[None, :])
                 continue
             cs = sites[is_cand]
-            open_until.append(cs[-1])
+            if capped:
+                open_until.append(cs[-1])
             self.first[f], self.last[f] = cs[0], cs[-1]
             for j, l in zip(cs, lik[is_cand]):
                 self.labelled[j].append((f, l[0], l[1]))
-        self.num_linking = len(self.first)
+        self.num_linking = sum(f >= num_forced for f in self.first)
         self.starts = [[] for _ in range(m)]
         self.ends = [[] for _ in range(m)]
         for f in self.first:
             self.starts[self.first[f]].append(f)
             self.ends[self.last[f]].append(f)
         self.config_counts = []
-        # A scaffold with errors in its phase. The label is 0 where the first haplotype
-        # of the scaffold is the first haplotype of the individual. It is read at each
-        # heterozygous site of the scaffold, wrongly with the probability of a flip,
-        # and changes between one such site and the next with that of a switch.
-        self.has_orientation = orientation is not None
-        self.switch, self.switch_into = 0.0, set()
-        if self.has_orientation:
-            hets, alleles, self.switch, flip = orientation
-            for j, allele in zip(hets, alleles):
-                lik = (1 - flip, flip) if allele == 0 else (flip, 1 - flip)
-                self.labelled[j].append((SCAFFOLD, *lik))
-            self.switch_into = {int(j) for j in hets[1:]}
-
-    def switch_orientation(self, state):
-        """Let the label of the scaffold change, as it can between two of its sites."""
-        if self.switch <= 0 or not state.configs:
-            return state
-        i = state.active.index(SCAFFOLD)
-
-        def other(key):
-            return key[:i] + (1 - key[i],) + key[i + 1 :]
-
-        configs = {}
-        for key in set(state.configs) | {other(key) for key in state.configs}:
-            parts = []
-            for source, weight in ((key, 1 - self.switch), (other(key), self.switch)):
-                if source in state.configs:
-                    P, Q = state.configs[source]
-                    parts.append((np.sqrt(weight) * P, np.sqrt(weight) * Q))
-            P = np.hstack([part[0] for part in parts])
-            Q = np.hstack([part[1] for part in parts])
-            configs[key] = compress(P, Q, self.max_rank, self.tolerance)
-        return State(state.active, configs, state.logscale)
 
     def transition(self, state, j):
         r = self.r[j]
@@ -434,15 +423,11 @@ class _Smoother:
         state = self.emit(state, j, self.starts[j], self.ends[j], mask)
         if j + 1 < self.m and state.configs:
             state = self.transition(state, j + 1)
-            if j + 1 in self.switch_into:
-                state = self.switch_orientation(state)
         return state
 
     def backward_step(self, state, j):
         """From the suffix after site j to the suffix after site j - 1."""
         state = self.emit(state, j, self.ends[j], self.starts[j])
-        if j in self.switch_into:
-            state = self.switch_orientation(state)
         return self.transition(state, j)
 
     def site_posterior(self, f, b, j, strict=True):
@@ -497,10 +482,7 @@ class _Smoother:
         # times the size of the panel.
         size = self.block_size or max(16, int(np.ceil(np.sqrt(m))))
         tops = {}
-        if self.has_orientation:
-            b = State([SCAFFOLD], {(0,): (one, one), (1,): (one, one)})
-        else:
-            b = State([], {(): (one, one)})
+        b = State([], {(): (one, one)})
         for j in range(m - 1, -1, -1):
             if j == m - 1 or (j + 1) % size == 0:
                 tops[j // size] = b
@@ -529,11 +511,7 @@ class _Smoother:
         wanted = {}
         for j, k in pairs:
             wanted.setdefault(j, []).append(k)
-        if self.has_orientation:
-            # At its first site the scaffold fixes which haplotype is which.
-            f = State([SCAFFOLD], {(0,): (one / n, one / n)})
-        else:
-            f = State([], {(): (one / n, one / n)})
+        f = State([], {(): (one / n, one / n)})
         genotype_probs = np.zeros((m, 3))
         allele_probs = np.zeros((m, 2, 2))
         tables = {}
@@ -652,7 +630,6 @@ def phase_impute_reads(
     pairs=(),
     scaffold=None,
     scaffold_switch_error=0.0,
-    scaffold_flip_error=0.0,
     site_likelihoods=None,
     link_fragments=True,
     candidate_threshold=1e-3,
@@ -694,18 +671,15 @@ def phase_impute_reads(
         as known, and fix which haplotype is which, so that `haplotype_probabilities`
         gives the phase of all the other sites relative to the scaffold.
     :param float scaffold_switch_error: The probability that the phase of the scaffold
-        changes wrongly between one of its heterozygous sites and the next, so that
-        all the sites after it are the other way round.
-    :param float scaffold_flip_error: The probability that the phase of the scaffold
-        is wrong at one of its heterozygous sites alone, with the sites around it
-        unchanged. With both at zero, the default, the phase of the scaffold is
-        taken as certain, and phase probabilities relative to it are then too
-        confident if it has errors. Otherwise the genotypes of the scaffold are still
-        taken as known and its first heterozygous site fixes which haplotype is
-        which, up to a flip. With a switch error, `haplotype_probabilities` far
-        from that site are less certain even where the phase is well known nearby,
-        so for the phase of a variant relative to the scaffold around it, ask for it
-        in `pairs` with the nearest heterozygous scaffold site.
+        between one of its heterozygous sites and the next is wrong. At zero, the
+        default, the phase of the scaffold is taken as certain, and phase
+        probabilities relative to it are then too confident if it has errors. Above
+        zero, the genotypes of the scaffold are still taken as known, the first
+        heterozygous site fixes which haplotype is which, and `haplotype_probabilities`
+        allow for the errors.
+        Far from that site they are then less certain even where the phase is
+        well known nearby, so for the phase of a variant relative to the scaffold
+        around it, ask for it in `pairs` with the nearest heterozygous scaffold site.
     :param numpy.ndarray site_likelihoods: Optional array of size (m, 2, 2), with other
         data at each site: its likelihood for each pair of alleles of the individual.
         See genotype_tables for genotypes.
@@ -730,7 +704,7 @@ def phase_impute_reads(
         raise ValueError("Reference panel can only have alleles 0 and 1.")
     m = H.shape[0]
     fragments = check_fragments(fragments, m)
-    orientation = None
+    links = []
     r, mu = check_probabilities(prob_recombination, prob_mutation, m)
     if site_likelihoods is None:
         site_likelihoods = np.ones((m, 2, 2))
@@ -739,26 +713,14 @@ def phase_impute_reads(
         raise ValueError("Site likelihoods must be of size (number of sites, 2, 2).")
     if not np.all((site_likelihoods >= 0) & np.isfinite(site_likelihoods)):
         raise ValueError("Site likelihoods must be non-negative.")
-    for error in (scaffold_switch_error, scaffold_flip_error):
-        if not 0 <= error <= 0.5:
-            raise ValueError("Errors of the scaffold must be between 0 and 0.5.")
     if scaffold is not None:
-        uncertain = scaffold_switch_error > 0 or scaffold_flip_error > 0
-        tables = scaffold_tables(scaffold, phased=not uncertain)
+        tables = scaffold_tables(scaffold, scaffold_switch_error)
         if len(tables) != m:
             raise ValueError("Scaffold must be of size (2, number of sites).")
         site_likelihoods = site_likelihoods * tables
-        if uncertain:
-            scaffold = np.asarray(scaffold)
-            hets = np.flatnonzero(
-                (scaffold[0] != scaffold[1]) & (scaffold[0] != core.MISSING)
-            )
-            orientation = (
-                hets,
-                scaffold[0, hets],
-                scaffold_switch_error,
-                scaffold_flip_error,
-            )
+        if scaffold_switch_error != 0:
+            links = scaffold_links(scaffold, scaffold_switch_error)
+    fragments = links + fragments
     pairs = [(int(j), int(k)) for j, k in pairs]
     if any(not 0 <= j < k < m for j, k in pairs):
         raise ValueError("Each pair of sites must have 0 <= j < k < number of sites.")
@@ -780,7 +742,7 @@ def phase_impute_reads(
             beam,
             min_weight,
             max_open,
-            orientation,
+            len(links),
         )
         result = smoother.run(pairs)
         if not np.all(np.isfinite(result.genotype_probabilities)):
@@ -791,10 +753,10 @@ def phase_impute_reads(
 
     none = np.zeros(m, dtype=bool)
     covered = np.zeros(m, dtype=int)
-    for sites, _ in fragments:
+    for sites, _ in fragments[len(links) :]:
         covered[sites] += 1
     can_link = link_fragments and any(
-        np.sum(covered[sites] > 0) >= 2 for sites, _ in fragments
+        np.sum(covered[sites] > 0) >= 2 for sites, _ in fragments[len(links) :]
     )
     if not can_link:
         return run(none, pairs)
