@@ -29,7 +29,7 @@ def get_example(seed, num_hets, with_noncopy=False, num_haps=8, num_sites=14):
     return H, query[np.newaxis].astype(np.int8), r, mu
 
 
-def sum_over_phases(H, query, r, mu):
+def sum_over_phases(H, query, r, mu, scaffold=None):
     """
     Return the log likelihood, the probabilities of the genotypes, and the probability that
     allele 1 is on the same haplotype as at the relative heterozygote, by running
@@ -38,6 +38,7 @@ def sum_over_phases(H, query, r, mu):
     g = query[0]
     m = len(g)
     hets = np.flatnonzero(g == 1)
+    refs = hets if scaffold is None else hets[scaffold[hets]]
     total = 0
     pairs = np.zeros((m, 2, 2))
     same = np.zeros(m)
@@ -61,7 +62,7 @@ def sum_over_phases(H, query, r, mu):
         for j in range(m):
             ref = 0
             if len(hets) > 0:
-                ref = h[0, max([k for k in hets if k < j], default=hets[0])]
+                ref = h[0, max([k for k in refs if k < j], default=refs[0])]
             # Put the haplotype with allele 0 at the relative heterozygote first.
             x, y = (p[1][j], p[0][j]) if ref == 1 else (p[0][j], p[1][j])
             pairs[j] += weight * np.outer([1 - x, x], [1 - y, y])
@@ -74,7 +75,7 @@ def sum_over_phases(H, query, r, mu):
     same = np.where(g == 1, same / total, pairs[:, 0, 1] / het)
     if len(hets) > 0:
         same[(g != MISSING) & (g != 1)] = np.nan
-        same[hets[0]] = np.nan
+        same[refs[0]] = np.nan
     else:
         same[:] = np.nan
     return np.log10(total), gp, same
@@ -82,9 +83,9 @@ def sum_over_phases(H, query, r, mu):
 
 @pytest.mark.filterwarnings("ignore:Rescaling")
 class TestAgainstSumOverPhases:
-    def verify(self, H, query, r, mu, **kwargs):
-        ll, gp, same = sum_over_phases(H, query, r, mu)
-        result = lshmm.phase_impute(H, query, r, mu, **kwargs)
+    def verify(self, H, query, r, mu, scaffold=None, **kwargs):
+        ll, gp, same = sum_over_phases(H, query, r, mu, scaffold)
+        result = lshmm.phase_impute(H, query, r, mu, scaffold=scaffold, **kwargs)
         np.testing.assert_allclose(result.log_likelihood, ll, atol=1e-10)
         np.testing.assert_allclose(result.genotype_probabilities, gp, atol=1e-10)
         np.testing.assert_allclose(result.same_phase, same, atol=1e-9)
@@ -105,6 +106,15 @@ class TestAgainstSumOverPhases:
         example = get_example(3, num_hets, with_noncopy=True)
         result = self.verify(*example, max_rank=max_rank, compression=compression)
         assert result.max_rank <= max_rank
+
+    @pytest.mark.parametrize("in_scaffold", [[0], [5], [2, 3], [0, 1, 4]])
+    @pytest.mark.parametrize("seed", [1, 2, 3])
+    def test_scaffold(self, seed, in_scaffold):
+        H, query, r, mu = get_example(seed, 6, with_noncopy=True)
+        H[:, :2] = np.where(np.arange(len(H))[:, np.newaxis] % 3 == 0, 0, H[:, :2])
+        scaffold = np.zeros(len(H), dtype=bool)
+        scaffold[np.flatnonzero(query[0] == 1)[in_scaffold]] = True
+        self.verify(H, query, r, mu, scaffold, max_rank=None)
 
     def test_no_missing(self):
         H, query, r, mu = get_example(4, 5)
@@ -175,6 +185,38 @@ class TestHaplotypes:
         if truth[0, first] == 1:
             truth = truth[::-1]
         np.testing.assert_array_equal(result.haplotypes, truth)
+
+
+class TestScaffold:
+    def test_first_het_if_empty(self):
+        H, query, r, mu = get_example(1, 4)
+        scaffold = np.zeros(len(H), dtype=bool)
+        a = lshmm.phase_impute(H, query, r, mu, scaffold=scaffold)
+        scaffold[np.flatnonzero(query[0] == 1)[0]] = True
+        b = lshmm.phase_impute(H, query, r, mu, scaffold=scaffold)
+        np.testing.assert_array_equal(a.same_phase, b.same_phase)
+
+    def test_absent_variant(self):
+        # A variant that isn't in the panel has no information about phase, and doesn't
+        # change that of the others.
+        H, query, r, mu = get_example(2, 5)
+        j = np.flatnonzero(query[0] == 1)[2]
+        H[j] = 0
+        scaffold = np.arange(len(H)) != j
+        a = lshmm.phase_impute(H, query, r, mu, max_rank=None)
+        b = lshmm.phase_impute(H, query, r, mu, scaffold=scaffold, max_rank=None)
+        np.testing.assert_array_equal(a.same_phase, b.same_phase)
+        np.testing.assert_allclose(a.same_phase[j], 0.5)
+        np.testing.assert_allclose(a.haplotype_probabilities[:, j], 0.5)
+        keep = scaffold & (query[0] == 1)
+        query[0, j] = MISSING
+        b = lshmm.phase_impute(H, query, r, mu, max_rank=None)
+        np.testing.assert_allclose(a.same_phase[keep], b.same_phase[keep])
+
+    @pytest.mark.parametrize("scaffold", [[True], np.ones(14, dtype=int)])
+    def test_bad_scaffold(self, scaffold):
+        with pytest.raises(ValueError, match="Scaffold"):
+            lshmm.phase_impute(*get_example(1, 4), scaffold=scaffold)
 
 
 class TestCompression:

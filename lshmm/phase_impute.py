@@ -34,21 +34,21 @@ class PhaseImputeResult:
     """
     The result of phase_impute for one individual at m sites.
 
-    Phase at a site is relative to a typed heterozygote: the previous one, or the first
-    one at the sites before it.
+    Phase at a site is relative to a typed heterozygote in the scaffold: the previous one,
+    or the first one at the sites before it.
 
     * `genotype_probabilities` is of size (m, 3), and holds the probability of 0, 1, and 2
       copies of allele 1. Typed genotypes are kept as they are.
     * `same_phase` is of size m. It holds the probability that allele 1 is on the same
       haplotype as it is at the relative heterozygote, given that the site is
       heterozygous. This covers typed and imputed sites. It is NaN where there is nothing
-      to phase: typed homozygotes, the first typed heterozygote, and every site
+      to phase: typed homozygotes, the first heterozygote in the scaffold, and every site
       if no typed site is heterozygous.
     * `haplotypes` is of size (2, m), and holds the most probable genotypes, phased.
-      The first typed heterozygote has allele 1 on the second haplotype.
+      The first heterozygote in the scaffold has allele 1 on the second haplotype.
       If there is none, the phase of imputed heterozygotes is arbitrary.
     * `haplotype_probabilities` is of size (2, m), and holds the probability of allele 1 on
-      each haplotype, given the phase of the typed heterozygotes in `haplotypes`.
+      each haplotype, given the phase of the scaffold in `haplotypes`.
     * `log_likelihood` is in base 10, as elsewhere in lshmm.
     * `max_rank` is the largest number of components used.
     """
@@ -121,13 +121,16 @@ class ZeroLikelihoodError(Exception):
     pass
 
 
-def observe(f, genotype, h, e, compress, count=None):
+def observe(f, genotype, h, e, compress, is_scaffold=True, count=None):
     """
     Apply the emission at a site and normalise, returning the normalisation factor.
 
     The alleles of the haplotypes in the panel are h, and the probabilities of
     a mismatch and a match at the site are e. If count is given, each row of the factors
     is for that many haplotypes.
+
+    A heterozygote in the scaffold sets the labels of the rows and the columns.
+    Any other keeps those of the scaffold, and adds up the two phases.
     """
     copiable = h != core.NONCOPY
     scale = 1
@@ -141,7 +144,10 @@ def observe(f, genotype, h, e, compress, count=None):
             (e[(h == a).astype(int)] * copiable)[:, np.newaxis]
             for a in (genotype // 2, (genotype + 1) // 2)
         ]
-        if genotype == 1 and is_phased:
+        if genotype == 1 and not is_scaffold:
+            P, Q = np.hstack((P * e_p, P * e_q)), np.hstack((Q * e_q, Q * e_p))
+            P, Q = compress(P, Q)
+        elif genotype == 1 and is_phased:
             P, Q = np.hstack((P, Q)) * e_p, np.hstack((Q, P)) * e_q
             P, Q = compress(P, Q)
         else:
@@ -172,10 +178,14 @@ def same_phase_probability(overlaps):
     return same / (same + other)
 
 
-def allele_pairs(overlaps, is_phased):
+def allele_pairs(overlaps, is_phased, e=None):
     """
     Return the probability of copying each pair of alleles at a missing site.
     The first allele is on the haplotype with allele 0 at the relative heterozygote.
+
+    If the probabilities e of a mismatch and a match are given, then the site is typed as
+    a heterozygote, and the pairs are of the alleles of the query. In this case, the
+    prefix does not include the emission at the site.
 
     For each allele, overlaps has the products over the haplotypes with the allele, as
     for same_phase_probability. The prefix has had a heterozygote if is_phased.
@@ -190,13 +200,17 @@ def allele_pairs(overlaps, is_phased):
                 pairs[x, y] += np.sum(overlaps[x][1] * overlaps[y][2])
     # Compressing by singular values can give values just below zero.
     pairs = np.maximum(pairs, 0)
+    if e is not None:
+        E = np.array([[e[1], e[0]], [e[0], e[1]]])
+        pairs = (E @ pairs @ E) * [[0, 1], [1, 0]]
     return pairs / np.sum(pairs)
 
 
 class _Smoother:
-    def __init__(self, H, g, r, e, max_rank, compression):
+    def __init__(self, H, g, is_scaffold, r, e, max_rank, compression):
         self.H = H
         self.g = g
+        self.is_scaffold = is_scaffold
         self.r = r
         self.r_n = r / core.get_num_copiable_entries(H)
         self.e = e
@@ -210,7 +224,14 @@ class _Smoother:
     def observe(self, f, j):
         """Apply the emission at site j and normalise, returning the factor."""
         try:
-            f, total = observe(f, self.g[j], self.H[j], self.e[j], self.compress)
+            f, total = observe(
+                f,
+                self.g[j],
+                self.H[j],
+                self.e[j],
+                self.compress,
+                self.is_scaffold[j],
+            )
         except ZeroLikelihoodError as err:
             raise ValueError(
                 f"The genotypes have zero likelihood at site {j}."
@@ -218,10 +239,11 @@ class _Smoother:
         self.max_rank_used = max(self.max_rank_used, f.P.shape[1])
         return f, total
 
-    def forward_step(self, f, j):
-        if j > 0:
-            f = Factors(self.transition(f.P, j), self.transition(f.Q, j), f.is_phased)
-        return self.observe(f, j)
+    def predict(self, f, j):
+        """Go from the prefix up to site j - 1 to the prefix before site j."""
+        if j == 0:
+            return f
+        return Factors(self.transition(f.P, j), self.transition(f.Q, j), f.is_phased)
 
     def backward_step(self, b, j):
         """Go from the suffix after site j to the suffix after site j - 1."""
@@ -231,7 +253,8 @@ class _Smoother:
     def run(self):
         """
         Return the log likelihood, the probability of each pair of alleles at the missing
-        sites, and the probability of the same phase at the typed heterozygotes.
+        sites and the heterozygotes outside the scaffold, and the probability of the same
+        phase at the heterozygotes in the scaffold.
 
         The forward variables are kept at the start of each block of about sqrt(m) sites,
         and the others are calculated again when the backward pass gets to the block.
@@ -244,7 +267,7 @@ class _Smoother:
         for j in range(m):
             if j % size == 0:
                 checkpoints.append(f)
-            f, c = self.forward_step(f, j)
+            f, c = self.observe(self.predict(f, j), j)
             log_likelihood += np.log10(c)
 
         pairs = np.full((m, 2, 2), np.nan)
@@ -256,13 +279,18 @@ class _Smoother:
             forward = []
             f = checkpoints.pop()
             for j in range(start, min(start + size, m)):
-                f, _ = self.forward_step(f, j)
-                forward.append(f)
+                before = self.predict(f, j)
+                f, _ = self.observe(before, j)
+                is_outside = self.g[j] == 1 and not self.is_scaffold[j]
+                forward.append(before if is_outside else f)
             for j in range(start + len(forward) - 1, start - 1, -1):
                 f = forward.pop()
-                if self.g[j] == core.MISSING:
+                is_outside = self.g[j] == 1 and not self.is_scaffold[j]
+                if self.g[j] == core.MISSING or is_outside:
                     by_allele = [self.overlaps(f, b, self.H[j] == a) for a in range(2)]
-                    pairs[j] = allele_pairs(by_allele, f.is_phased)
+                    pairs[j] = allele_pairs(
+                        by_allele, f.is_phased, self.e[j] if is_outside else None
+                    )
                 elif self.g[j] == 1:
                     if next_het != -1:
                         same_phase[next_het] = same_phase_probability(
@@ -304,10 +332,25 @@ def check_query(query, prob_recombination, prob_mutation, m):
     return g, *probs
 
 
-def make_result(g, log_likelihood, pairs, same_phase, max_rank):
+def check_scaffold(scaffold, g, has_both_alleles):
     """
-    Make a PhaseImputeResult from the genotypes, the probabilities of the pairs of
-    alleles at the missing sites, and of the same phase at the typed heterozygotes.
+    Return whether each site is in the scaffold, with at least one heterozygote.
+    The default is the sites with both alleles in the reference.
+    """
+    is_scaffold = np.array(has_both_alleles if scaffold is None else scaffold)
+    if is_scaffold.shape != g.shape or is_scaffold.dtype != bool:
+        raise ValueError("Scaffold must be a boolean array of size m.")
+    hets = np.flatnonzero(g == 1)
+    if len(hets) > 0 and not np.any(is_scaffold[hets]):
+        is_scaffold[hets[0]] = True
+    return is_scaffold
+
+
+def make_result(g, is_scaffold, log_likelihood, pairs, same_phase, max_rank):
+    """
+    Make a PhaseImputeResult from the genotypes, the sites in the scaffold, the
+    probabilities of the pairs of alleles at the sites outside it, and of the same
+    phase at the heterozygotes in it.
     """
     m = len(g)
     missing = g == core.MISSING
@@ -318,20 +361,22 @@ def make_result(g, log_likelihood, pairs, same_phase, max_rank):
     )[missing]
     calls = np.where(missing, np.argmax(genotype_probs, axis=1), g)
 
-    # Follow the haplotype with allele 1 along the typed heterozygotes.
-    typed_hets = np.flatnonzero(g == 1)
+    # Follow the haplotype with allele 1 along the heterozygotes in the scaffold.
+    scaffold = np.flatnonzero((g == 1) & is_scaffold)
+    # The sites that are phased relative to the scaffold.
+    outside = missing | ((g == 1) & ~is_scaffold)
     carrier = np.ones(m, dtype=int)
-    if len(typed_hets) > 0:
+    if len(scaffold) > 0:
         het = genotype_probs[:, 1]
-        can_phase = missing & (het > 0)
+        can_phase = outside & (het > 0)
         same_phase[can_phase] = pairs[can_phase, 0, 1] / het[can_phase]
-        switch = same_phase[typed_hets[1:]] < 0.5
-        carrier[typed_hets[1:]] = (1 + np.cumsum(switch)) % 2
-        previous = np.maximum(np.searchsorted(typed_hets, np.arange(m)) - 1, 0)
-        carrier[missing] = carrier[typed_hets[previous[missing]]]
+        switch = same_phase[scaffold[1:]] < 0.5
+        carrier[scaffold[1:]] = (1 + np.cumsum(switch)) % 2
+        previous = np.maximum(np.searchsorted(scaffold, np.arange(m)) - 1, 0)
+        carrier[outside] = carrier[scaffold[previous[outside]]]
     # Now the probability that allele 1 is on the haplotype that carries it at the
     # relative heterozygote.
-    on_carrier = np.where(np.isnan(same_phase) | ~missing, 0.5, same_phase)
+    on_carrier = np.where(np.isnan(same_phase) | ~outside, 0.5, same_phase)
     haplotype_probs = np.zeros((2, m))
     sites = np.arange(m)
     haplotype_probs[carrier, sites] = (
@@ -344,7 +389,7 @@ def make_result(g, log_likelihood, pairs, same_phase, max_rank):
     haplotypes = np.tile(calls // 2, (2, 1)).astype(np.int8)
     is_het = calls == 1
     haplotypes[carrier[is_het], sites[is_het]] = 1
-    haplotype_probs[:, ~missing] = haplotypes[:, ~missing]
+    haplotype_probs[:, ~outside] = haplotypes[:, ~outside]
 
     return PhaseImputeResult(
         genotype_probabilities=genotype_probs,
@@ -362,6 +407,7 @@ def phase_impute(
     prob_recombination,
     prob_mutation,
     *,
+    scaffold=None,
     max_rank=8,
     compression="svd",
 ):
@@ -378,6 +424,12 @@ def phase_impute(
     :param prob_recombination: Recombination probability, a scalar or an array of size m.
         The value at the first site is not used.
     :param prob_mutation: Mutation probability, a scalar or an array of size m.
+    :param numpy.ndarray scaffold: Whether to use each site in the scaffold, a boolean
+        array of size m. Heterozygotes in the scaffold are phased relative to the one
+        before. Any others are phased relative to the scaffold, so the phase of
+        the scaffold does not depend on calls at uncertain sites, such as rare variants.
+        By default, the scaffold is the sites with both alleles in the panel. The panel
+        has no information about the phase of the others.
     :param int max_rank: Maximum number of components in the forward and backward
         variables. If None, keep all of them, so that the result is exact up to rounding.
         This can be slow for a large panel.
@@ -400,7 +452,11 @@ def phase_impute(
         num_alleles=core.get_num_alleles(H, alleles),
         scale_mutation_rate=True,
     )
-    smoother = _Smoother(H, g, r, e, max_rank, compression)
+    has_both_alleles = np.any(H == 0, axis=1) & np.any(H == 1, axis=1)
+    is_scaffold = check_scaffold(scaffold, g, has_both_alleles)
+    smoother = _Smoother(H, g, is_scaffold, r, e, max_rank, compression)
     log_likelihood, pairs, same_phase = smoother.run()
 
-    return make_result(g, log_likelihood, pairs, same_phase, smoother.max_rank_used)
+    return make_result(
+        g, is_scaffold, log_likelihood, pairs, same_phase, smoother.max_rank_used
+    )

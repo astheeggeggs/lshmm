@@ -23,6 +23,7 @@ from lshmm.phase_impute import (
     _compress_svd,
     allele_pairs,
     check_query,
+    check_scaffold,
     make_result,
     observe,
     same_phase_probability,
@@ -367,7 +368,7 @@ class _State:
 
 
 class _TreeSmoother:
-    def __init__(self, sites, g, r, mu, max_rank, tolerance):
+    def __init__(self, sites, g, scaffold, r, mu, max_rank, tolerance):
         self.sites = sites
         self.g = g
         self.r = r
@@ -377,6 +378,7 @@ class _TreeSmoother:
         m = sites.num_sites
         self.n = np.zeros(m, dtype=np.int64)
         num_alleles = np.zeros(m, dtype=np.int8)
+        has_both_alleles = np.zeros(m, dtype=bool)
         tree = _LocalTree(sites)
         for j in range(m):
             tree.move(1)
@@ -386,11 +388,13 @@ class _TreeSmoother:
             derived = _count_derived(
                 tree.parent, tree.size, tree.mark, *sites.mutations(j)
             )
+            has_both_alleles[j] = 0 < derived < self.n[j]
             has_allele = [
                 derived < self.n[j] or g[j] in [0, 1],
                 derived > 0 or g[j] in [1, 2],
             ]
             num_alleles[j] = np.sum(has_allele)
+        self.is_scaffold = check_scaffold(scaffold, g, has_both_alleles)
         self.e = core.get_emission_matrix_haploid(
             mu=mu, num_sites=m, num_alleles=num_alleles, scale_mutation_rate=True
         )
@@ -495,7 +499,13 @@ class _TreeSmoother:
 
         try:
             f, total = observe(
-                state.factors, self.g[j], allele, self.e[j], compress, state.count
+                state.factors,
+                self.g[j],
+                allele,
+                self.e[j],
+                compress,
+                self.is_scaffold[j],
+                state.count,
             )
         except ZeroLikelihoodError as err:
             raise ValueError(
@@ -525,7 +535,8 @@ class _TreeSmoother:
     def run(self):
         """
         Return the log likelihood, the probability of each pair of alleles at the missing
-        sites, and the probability of the same phase at the typed heterozygotes.
+        sites and the heterozygotes outside the scaffold, and the probability of the same
+        phase at the heterozygotes in the scaffold.
 
         The forward variables are kept at the start of each block of about sqrt(m) sites,
         and the others are calculated again when the backward pass gets to the block.
@@ -553,16 +564,24 @@ class _TreeSmoother:
         b = self.start(tree_b, 1.0)
         for start in range((len(checkpoints) - 1) * size, -1, -size):
             tree.seek(start)
-            f, _ = self.observe(checkpoints.pop(), tree)
-            forward = [f]
-            for _ in range(start + 1, min(start + size, m)):
-                f, _ = self.observe(self.transition(f, tree, 1), tree)
-                forward.append(f)
+            forward = []
+            before = checkpoints.pop()
+            for j in range(start, min(start + size, m)):
+                if j > start:
+                    before = self.transition(f, tree, 1)
+                f, _ = self.observe(before, tree)
+                is_outside = self.g[j] == 1 and not self.is_scaffold[j]
+                forward.append(before if is_outside else f)
             for j in range(start + len(forward) - 1, start - 1, -1):
                 f = forward.pop()
                 is_phased = f.factors.is_phased
-                if self.g[j] == core.MISSING:
-                    pairs[j] = allele_pairs(self.overlaps(f, b, tree_b), is_phased)
+                is_outside = self.g[j] == 1 and not self.is_scaffold[j]
+                if self.g[j] == core.MISSING or is_outside:
+                    pairs[j] = allele_pairs(
+                        self.overlaps(f, b, tree_b),
+                        is_phased,
+                        self.e[j] if is_outside else None,
+                    )
                 elif self.g[j] == 1:
                     if next_het != -1:
                         by_allele = self.overlaps(f, b, tree_b)
@@ -577,7 +596,14 @@ class _TreeSmoother:
 
 
 def phase_impute_ts(
-    ts, query, prob_recombination, prob_mutation, *, max_rank=8, tolerance=1e-8
+    ts,
+    query,
+    prob_recombination,
+    prob_mutation,
+    *,
+    scaffold=None,
+    max_rank=8,
+    tolerance=1e-8,
 ):
     """
     Phase and impute the unphased genotypes of an individual at the same time, copying
@@ -598,6 +624,8 @@ def phase_impute_ts(
     :param prob_recombination: Recombination probability, a scalar or an array of size m.
         The value at the first site is not used.
     :param prob_mutation: Mutation probability, a scalar or an array of size m.
+    :param numpy.ndarray scaffold: Whether to use each site in the scaffold, as for
+        :func:`phase_impute`. By default, the sites with both alleles in the tree.
     :param int max_rank: Maximum number of components in the forward and backward
         variables, keeping the largest singular values. If None, keep all of them.
     :param float tolerance: A node takes the values of the closest ancestor that has
@@ -613,6 +641,13 @@ def phase_impute_ts(
     if not tolerance >= 0:
         raise ValueError("Tolerance must be at least 0.")
     g, r, mu = check_query(query, prob_recombination, prob_mutation, ts.num_sites)
-    smoother = _TreeSmoother(_Sites(ts), g, r, mu, max_rank, tolerance)
+    smoother = _TreeSmoother(_Sites(ts), g, scaffold, r, mu, max_rank, tolerance)
     log_likelihood, pairs, same_phase = smoother.run()
-    return make_result(g, log_likelihood, pairs, same_phase, smoother.max_rank_used)
+    return make_result(
+        g,
+        smoother.is_scaffold,
+        log_likelihood,
+        pairs,
+        same_phase,
+        smoother.max_rank_used,
+    )
