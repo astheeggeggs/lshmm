@@ -27,6 +27,7 @@ Note that there are two special values `NONCOPY` and `MISSING`. `NONCOPY` (or `-
   * Joint phasing and imputation of unphased genotypes (`phase_impute`, and `phase_impute_ts` on a tree sequence)
   * Joint phasing and imputation from sequencing reads (`phase_impute_reads`)
   * Viterbi algorithm using the PBWT
+* Phasing of the rare variants of a cohort (`phase_carriers`)
 
 ### Viterbi algorithm using the PBWT
 `viterbi_pbwt` is an exact algorithm based on [Lunter (2019)](https://doi.org/10.1093/bioinformatics/bty735), whose running time per query depends only weakly on the size of the reference panel. An index of the panel can be built once and used for many queries.
@@ -90,3 +91,18 @@ fragments = lshmm.fragments_from_alignments("sample.bam", "chr20", positions, al
 For exomes, pass phased array genotypes of the same individual as `scaffold`, of size (2, m) with `MISSING` at the other sites. `haplotype_probabilities` then gives the phase of every site relative to the scaffold.
 
 It is approximate. Fragments keep track of their haplotype only where they cover two or more sites that may be heterozygous, and unlikely assignments of fragments to haplotypes are dropped. See the docstring for the arguments which control this, and for the settings that give the exact answer. The mutation probability is used as given at every site. Only biallelic sites are supported, and `NONCOPY` is not.
+
+### Phasing the rare variants of a cohort
+`phase_carriers` phases the rare variants of a cohort onto a scaffold of its common variants, which have been phased already by any other program. All the carriers of a variant are phased together: those who share it tend to copy from each other around it, on the haplotypes that have it. As in [SHAPEIT5](https://doi.org/10.1038/s41588-023-01415-w), each haplotype can always copy from the other carriers.
+
+```python
+# genotypes is of size (m, n). scaffold is of size (m, 2n), and MISSING at the sites to phase.
+result = lshmm.phase_carriers(genotypes, scaffold, genetic_position)
+result.haplotypes  # Phased genotypes at every site.
+result.probability  # For each heterozygote phased, in the order of result.site and result.individual.
+result.trans_probability(individual, site_1, site_2)  # Rare alleles on different haplotypes.
+```
+
+The model also has the age of the common ancestor of each pair of haplotypes. It uses this to phase variants with a single carrier, whose mutation is more likely to be on the longer branch. Most of these calls remain uncertain, and their probabilities say so.
+
+The scaffold must have every variant with over 20 heterozygotes. Only biallelic sites and unrelated individuals are supported.
