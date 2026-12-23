@@ -82,13 +82,13 @@ result.genotype_probabilities
 result.trans_probability(10, 14)  # Allele 1 is on different haplotypes at the two sites.
 ```
 
-`fragments_from_alignments` reads the fragments from a sorted and indexed BAM or CRAM file, given the positions and alleles of the sites. It needs [pysam](https://pysam.readthedocs.io), and takes single nucleotide variants only.
+`fragments_from_alignments` reads the fragments from a sorted and indexed BAM or CRAM file, given the positions and alleles of the sites. It needs [pysam](https://pysam.readthedocs.io), and takes single nucleotide variants only. Where the two reads of a pair overlap, a base is counted once. Base qualities are used as given, and near indels they overstate the evidence, which gives false heterozygotes: adjust them first with `samtools calmd -Ar`.
 
 ```python
 fragments = lshmm.fragments_from_alignments("sample.bam", "chr20", positions, alleles)
 ```
 
-For exomes, pass phased array genotypes of the same individual as `scaffold`, of size (2, m) with `MISSING` at the other sites. `haplotype_probabilities` then gives the phase of every site relative to the scaffold.
+For exomes, pass phased array genotypes of the same individual as `scaffold`, of size (2, m) with `MISSING` at the other sites. `haplotype_probabilities` then gives the phase of every site relative to the scaffold. The phase of the scaffold is taken as certain unless `scaffold_switch_error` gives the probability that it is wrong between one heterozygous site and the next. Set it if the scaffold was phased statistically, or the phase probabilities will be too confident. With it set, ask for the phase of a variant relative to the nearest heterozygous scaffold site with `pairs`, as only the first such site fixes which haplotype is which.
 
 It is approximate. Fragments keep track of their haplotype only where they cover two or more sites that may be heterozygous, and unlikely assignments of fragments to haplotypes are dropped. See the docstring for the arguments which control this, and for the settings that give the exact answer. The mutation probability is used as given at every site. Only biallelic sites are supported, and `NONCOPY` is not.
 
