@@ -538,6 +538,11 @@ def _phase_round(S, position, rare, rare_position, settings):
     return site[is_het], individual[is_het], probability[is_het]
 
 
+def _is_in_range(array, lowest, highest):
+    is_integer = np.issubdtype(array.dtype, np.integer)
+    return is_integer and np.min(array) >= lowest and np.max(array) <= highest
+
+
 def _check_probability(value, name):
     if not 0 < value < 1:
         raise ValueError(f"{name} must be between 0 and 1.")
@@ -588,7 +593,7 @@ def phase_carriers(
     :rtype: PhaseCarriersResult
     """
     g = np.asarray(genotypes)
-    H = np.array(scaffold, dtype=np.int8)
+    H = np.asarray(scaffold)
     if g.ndim != 2 or g.shape[0] == 0 or g.shape[1] < 2:
         raise ValueError(
             "Genotypes must be of size (m, n) with at least 2 individuals."
@@ -596,15 +601,18 @@ def phase_carriers(
     m, num_individuals = g.shape
     if H.shape != (m, 2 * num_individuals):
         raise ValueError("Scaffold must be of size (m, 2n).")
-    if not np.all(np.isin(H, [0, 1, core.MISSING])):
+    # These are written to need little memory, because the arrays can be large.
+    if not _is_in_range(H, core.MISSING, 1):
         raise ValueError("Scaffold can only have alleles 0 and 1, and MISSING.")
+    if not _is_in_range(g, core.MISSING, 2):
+        raise ValueError("Genotypes can only be 0, 1, 2, or MISSING.")
+    H = H.astype(np.int8)
+    g = g.astype(np.int8, copy=False)
     is_scaffold = np.all(H != core.MISSING, axis=1)
     if np.any(H[~is_scaffold] != core.MISSING):
         raise ValueError("Each site must be either phased or MISSING in everyone.")
     if not np.any(is_scaffold):
         raise ValueError("Scaffold must have at least one site.")
-    if not np.all(np.isin(g[~is_scaffold], [0, 1, 2, core.MISSING])):
-        raise ValueError("Genotypes can only be 0, 1, 2, or MISSING.")
     position = np.asarray(genetic_position, dtype=float) / 100
     if position.shape != (m,) or not np.all(np.isfinite(position)):
         raise ValueError("Genetic position must be an array of size m.")
