@@ -66,19 +66,15 @@ def column_runs(reference_panel):
 
     These are read off the index in lshmm.pbwt. That index is built from the
     last site to the first, so it is built on the panel with its sites
-    reversed: rank row m - 1 - j of that index describes column j here.
+    reversed: column m - 1 - j of that index is column j here.
     """
     panel = np.asarray(reference_panel)
-    m, n = panel.shape
     index = pbwt.PBWT(panel[::-1])
     cols = []
-    for j in range(m):
-        col = 1 - np.diff(index.ranks[m - 1 - j, 0])
-        cut = np.flatnonzero(np.diff(col)) + 1
-        starts = np.concatenate([[0], cut])
-        ends = np.concatenate([cut, [n]])
-        runs = [(int(col[s]), int(e - s)) for s, e in zip(starts, ends)]
-        cols.append((runs, int(index.ranks[m - 1 - j, 0, -1])))
+    for i in reversed(range(index.num_sites)):
+        alleles, lengths = index.get_runs(i)
+        runs = list(zip(alleles.tolist(), lengths.tolist()))
+        cols.append((runs, int(np.sum(lengths[alleles == 0]))))
     return cols
 
 
