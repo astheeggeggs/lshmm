@@ -26,7 +26,11 @@ import numpy as np
 from lshmm import core
 
 # Singular values below this fraction of the largest are rounding error.
-SINGULAR_VALUE_TOLERANCE = 1e-14
+ROUNDING_TOLERANCE = 1e-14
+# With a maximum rank, those below this fraction are left out too. A small error matters at
+# a heterozygote for a rare allele, where most of the probability before is on pairs of
+# haplotypes without it.
+SINGULAR_VALUE_TOLERANCE = 1e-9
 
 
 @dataclasses.dataclass
@@ -83,7 +87,8 @@ def _compress_svd(P, Q, max_rank):
     Q_p, R_p = np.linalg.qr(P)
     Q_q, R_q = np.linalg.qr(Q)
     U, s, Vt = np.linalg.svd(R_p @ R_q.T)
-    k = max(1, np.sum(s > SINGULAR_VALUE_TOLERANCE * s[0]))
+    tolerance = ROUNDING_TOLERANCE if max_rank is None else SINGULAR_VALUE_TOLERANCE
+    k = max(1, np.sum(s > tolerance * s[0]))
     if max_rank is not None:
         k = min(k, max_rank)
     root = np.sqrt(s[:k])
@@ -117,7 +122,7 @@ def get_compression(name, max_rank):
     return functools.partial(function, max_rank=max_rank)
 
 
-class ZeroLikelihoodError(Exception):
+class ZeroLikelihoodError(ValueError):
     pass
 
 
@@ -175,6 +180,8 @@ def same_phase_probability(overlaps):
     """
     same = max(0, np.sum(overlaps[0] * overlaps[3]))
     other = max(0, np.sum(overlaps[1] * overlaps[2]))
+    if same + other == 0:
+        raise ZeroLikelihoodError("The genotypes have zero likelihood.")
     return same / (same + other)
 
 
@@ -203,6 +210,8 @@ def allele_pairs(overlaps, is_phased, e=None):
     if e is not None:
         E = np.array([[e[1], e[0]], [e[0], e[1]]])
         pairs = (E @ pairs @ E) * [[0, 1], [1, 0]]
+    if np.sum(pairs) == 0:
+        raise ZeroLikelihoodError("The genotypes have zero likelihood.")
     return pairs / np.sum(pairs)
 
 
@@ -233,7 +242,7 @@ class _Smoother:
                 self.is_scaffold[j],
             )
         except ZeroLikelihoodError as err:
-            raise ValueError(
+            raise ZeroLikelihoodError(
                 f"The genotypes have zero likelihood at site {j}."
             ) from err
         self.max_rank_used = max(self.max_rank_used, f.P.shape[1])
@@ -408,7 +417,7 @@ def phase_impute(
     prob_mutation,
     *,
     scaffold=None,
-    max_rank=8,
+    max_rank=32,
     compression="svd",
 ):
     """
@@ -431,8 +440,9 @@ def phase_impute(
         By default, the scaffold is the sites with both alleles in the panel. The panel
         has no information about the phase of the others.
     :param int max_rank: Maximum number of components in the forward and backward
-        variables. If None, keep all of them, so that the result is exact up to rounding.
-        This can be slow for a large panel.
+        variables. With "svd", those that are too small to matter are left out as well, so
+        there are usually fewer. If None, keep all of them, so that the result is exact
+        up to rounding. This can be slow for a large panel.
     :param str compression: How to get down to `max_rank`, "svd" or "age".
         With "age", `max_rank` must be a power of two.
     :return: The phased and imputed genotypes, and their probabilities.
@@ -454,8 +464,13 @@ def phase_impute(
     )
     has_both_alleles = np.any(H == 0, axis=1) & np.any(H == 1, axis=1)
     is_scaffold = check_scaffold(scaffold, g, has_both_alleles)
-    smoother = _Smoother(H, g, is_scaffold, r, e, max_rank, compression)
-    log_likelihood, pairs, same_phase = smoother.run()
+    try:
+        smoother = _Smoother(H, g, is_scaffold, r, e, max_rank, compression)
+        log_likelihood, pairs, same_phase = smoother.run()
+    except ZeroLikelihoodError:
+        # This can be the error of the compression.
+        smoother = _Smoother(H, g, is_scaffold, r, e, None, "svd")
+        log_likelihood, pairs, same_phase = smoother.run()
 
     return make_result(
         g, is_scaffold, log_likelihood, pairs, same_phase, smoother.max_rank_used

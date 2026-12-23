@@ -238,6 +238,24 @@ class TestCompression:
         assert errors[2] < 0.01
 
 
+class TestLostLikelihood:
+    @pytest.mark.parametrize("seed", range(20))
+    def test_exact_instead(self, seed):
+        # With only two components, the error can be more than the probability of a
+        # heterozygote for a rare allele.
+        rng = np.random.default_rng(seed)
+        H = rng.integers(0, 2, size=(30, 20)).astype(np.int8)
+        H[::3] = 0
+        H[np.arange(0, 30, 3), rng.integers(0, 20, size=10)] = 1
+        query = np.ones((1, 30), dtype=np.int8)
+        result = lshmm.phase_impute(H, query, 1e-3, 1e-5, max_rank=2)
+        assert np.isfinite(result.log_likelihood)
+        assert np.all(np.isfinite(result.same_phase[1:]))
+        if result.max_rank > 2:
+            exact = lshmm.phase_impute(H, query, 1e-3, 1e-5, max_rank=None)
+            np.testing.assert_array_equal(result.same_phase, exact.same_phase)
+
+
 class TestBadInputs:
     @pytest.mark.parametrize(
         "changes",
