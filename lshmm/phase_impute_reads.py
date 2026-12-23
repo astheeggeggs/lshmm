@@ -671,6 +671,9 @@ def phase_impute_reads(
         zero, the genotypes of the scaffold are still taken as known, the first
         heterozygous site fixes which haplotype is which, and `haplotype_probabilities`
         allow for the errors.
+        Far from that site they are then less certain even where the phase is
+        well known nearby, so for the phase of a variant relative to the scaffold
+        around it, ask for it in `pairs` with the nearest heterozygous scaffold site.
     :param numpy.ndarray site_likelihoods: Optional array of size (m, 2, 2), with other
         data at each site: its likelihood for each pair of alleles of the individual.
         See genotype_tables for genotypes.
