@@ -4,3 +4,4 @@ msprime
 tskit
 numba
 numpy
+pysam
