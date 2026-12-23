@@ -546,6 +546,7 @@ class _Smoother:
             if j in wanted:
                 ks = sorted(wanted[j])
                 T = {k: np.zeros((2, 2, 2, 2)) for k in ks}
+                scales = {k: np.full((2, 2), -np.inf) for k in ks}
                 for a in range(2):
                     for c in range(2):
                         mask = np.zeros((2, 2))
@@ -557,10 +558,15 @@ class _Smoother:
                                 g = self.forward_step(g, i)
                                 i += 1
                             if g.configs:
+                                # The likelihood of the reads between j and k can be
+                                # too small for a double, so keep its scale apart.
+                                self._ref = scales[k][a, c] = g.logscale
                                 T[k][a, c] = self.site_posterior(
                                     g, backward_state(k), k
                                 )
                 for k in ks:
+                    if np.any(np.isfinite(scales[k])):
+                        T[k] *= np.exp(scales[k] - scales[k].max())[:, :, None, None]
                     total = T[k].sum()
                     tables[(j, k)] = T[k] / total if total > 0 else T[k]
             if (j + 1) % size == 0:

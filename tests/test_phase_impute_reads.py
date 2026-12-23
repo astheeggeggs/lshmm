@@ -424,6 +424,29 @@ def test_scaffold_switch_error_allows_for_a_wrong_scaffold():
     )
 
 
+def test_pairs_with_many_reads_between_them():
+    # The likelihood of the reads between the two sites is too small for a double.
+    m = 80
+    H = np.array([[0, 1, 0, 1], [0, 0, 1, 1]] * (m // 2), dtype=np.int8)
+    fragments, scaled = [], []
+    for start in range(m - 1):
+        for hap in (0, 3):
+            sites = np.array([start, start + 1])
+            lik = np.where(H[sites, hap][:, np.newaxis] == [0, 1], 0.99, 0.01)
+            fragments.extend([(sites, lik * 1e-3)] * 2)
+            scaled.extend([(sites, lik)] * 2)
+    pairs = [(0, m - 1), (1, 40)]
+    result = lshmm.phase_impute_reads(H, fragments, 0.05, 0.01, pairs=pairs)
+    expected = lshmm.phase_impute_reads(H, scaled, 0.05, 0.01, pairs=pairs)
+    assert result.log_likelihood < -1000
+    for pair in pairs:
+        assert np.isclose(np.sum(result.pair_probabilities[pair]), 1)
+        assert np.allclose(
+            result.pair_probabilities[pair], expected.pair_probabilities[pair]
+        )
+        assert np.isfinite(result.trans_probability(*pair))
+
+
 def test_bad_inputs():
     H, fragments, r, mu = get_example(0)
     with pytest.raises(ValueError, match="alleles 0 and 1"):
