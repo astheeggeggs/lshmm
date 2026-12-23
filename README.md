@@ -25,6 +25,7 @@ Note that there are two special values `NONCOPY` and `MISSING`. `NONCOPY` (or `-
   * Forward-backward algorithm
   * Viterbi algorithm
   * Viterbi algorithm using the PBWT
+  * Joint phasing and imputation of unphased genotypes (`phase_impute`)
 
 ### Viterbi algorithm using the PBWT
 `viterbi_pbwt` implements the exact algorithms of [Lunter (2019)](https://doi.org/10.1093/bioinformatics/bty735), whose running time per query depends only weakly on the size of the reference panel. An index of the panel can be built once and used for many queries.
@@ -41,3 +42,14 @@ The recombination probability must be the same at all sites, and `NONCOPY` is no
 * Non-copiable state in the reference panel (`NONCOPY`).
 * Missing state in the query (`MISSING`).
 * Multiallelic sites (haploid only).
+
+### Joint phasing and imputation
+`phase_impute` takes a reference panel and the unphased genotypes of an individual, with `MISSING` at the sites to impute. It returns genotype probabilities, and phases both the typed and the imputed heterozygotes.
+
+```python
+result = lshmm.phase_impute(reference_panel, query, prob_recombination, prob_mutation)
+result.haplotypes  # Phased genotypes at every site.
+result.haplotype_probabilities  # Probability of allele 1 on each haplotype.
+```
+
+It is approximate, with an error controlled by `max_rank`. Use `max_rank=None` for the exact answer. The approach follows the diploid algorithm in [tsls](https://github.com/tskit-dev/tsls).
