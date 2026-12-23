@@ -52,6 +52,8 @@ result.haplotypes  # Phased genotypes at every site.
 result.haplotype_probabilities  # Probability of allele 1 on each haplotype.
 ```
 
+The panel's own phase is often wrong for the rarest variants, such as singletons. `unphased` marks sites at which it is not used, only which individuals carry the allele. Haplotypes `2i` and `2i + 1` of the panel must then be from the same individual.
+
 It is approximate, with an error controlled by `max_rank`. Use `max_rank=None` for the exact answer. The approach follows the diploid algorithm in [tsls](https://github.com/tskit-dev/tsls).
 
 `phase_impute_ts` takes a [tskit](https://tskit.dev) tree sequence instead of a panel, and copies from the ancestors in its trees as well as the samples. Nodes with almost the same values share them, as in the tree-based haploid algorithm in tskit, so its running time grows slowly with the number of samples.

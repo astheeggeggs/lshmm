@@ -130,8 +130,8 @@ def observe(f, genotype, h, e, compress, is_scaffold=True, count=None):
     """
     Apply the emission at a site and normalise, returning the normalisation factor.
 
-    The alleles of the haplotypes in the panel are h, and the probabilities of
-    a mismatch and a match at the site are e. If count is given, each row of the factors
+    The alleles of the haplotypes in the panel are h, or the probabilities of allele 1 where
+    they are not known, and the probabilities of a mismatch and a match at the site are e. If count is given, each row of the factors
     is for that many haplotypes.
 
     A heterozygote in the scaffold sets the labels of the rows and the columns.
@@ -146,7 +146,7 @@ def observe(f, genotype, h, e, compress, is_scaffold=True, count=None):
     else:
         # The haplotype for the rows has allele 0 at a heterozygote.
         e_p, e_q = [
-            (e[(h == a).astype(int)] * copiable)[:, np.newaxis]
+            ((e[0] + (e[1] - e[0]) * match_probability(h, a)) * copiable)[:, np.newaxis]
             for a in (genotype // 2, (genotype + 1) // 2)
         ]
         if genotype == 1 and not is_scaffold:
@@ -168,6 +168,11 @@ def observe(f, genotype, h, e, compress, is_scaffold=True, count=None):
         raise ZeroLikelihoodError()
     root = np.sqrt(total)
     return Factors(P / root, Q / root, is_phased), scale * total
+
+
+def match_probability(h, allele):
+    """Return the probability that each haplotype has the allele. See observe for h."""
+    return h if allele == 1 else 1 - h
 
 
 def same_phase_probability(overlaps):
@@ -216,8 +221,9 @@ def allele_pairs(overlaps, is_phased, e=None):
 
 
 class _Smoother:
-    def __init__(self, H, g, is_scaffold, r, e, max_rank, compression):
+    def __init__(self, H, is_unphased, g, is_scaffold, r, e, max_rank, compression):
         self.H = H
+        self.is_unphased = is_unphased
         self.g = g
         self.is_scaffold = is_scaffold
         self.r = r
@@ -225,6 +231,16 @@ class _Smoother:
         self.e = e
         self.compress = get_compression(compression, max_rank)
         self.max_rank_used = 1
+
+    def alleles(self, j):
+        """Return the alleles in the panel, or the probabilities of allele 1."""
+        if not self.is_unphased[j]:
+            return self.H[j]
+        # Each haplotype of an individual is as likely to have either allele.
+        pairs = self.H[j].reshape(-1, 2)
+        is_copiable = np.all(pairs != core.NONCOPY, axis=1)
+        mean = np.repeat(np.mean(pairs, axis=1), 2)
+        return np.where(np.repeat(is_copiable, 2), mean, self.H[j])
 
     def transition(self, M, j):
         """Move the columns of M over the interval between sites j - 1 and j."""
@@ -236,7 +252,7 @@ class _Smoother:
             f, total = observe(
                 f,
                 self.g[j],
-                self.H[j],
+                self.alleles(j),
                 self.e[j],
                 self.compress,
                 self.is_scaffold[j],
@@ -296,7 +312,7 @@ class _Smoother:
                 f = forward.pop()
                 is_outside = self.g[j] == 1 and not self.is_scaffold[j]
                 if self.g[j] == core.MISSING or is_outside:
-                    by_allele = [self.overlaps(f, b, self.H[j] == a) for a in range(2)]
+                    by_allele = self.overlaps_by_allele(f, b, j)
                     pairs[j] = allele_pairs(
                         by_allele, f.is_phased, self.e[j] if is_outside else None
                     )
@@ -309,6 +325,16 @@ class _Smoother:
                 if j > 0:
                     b = self.backward_step(b, j)
         return log_likelihood, pairs, same_phase
+
+    def overlaps_by_allele(self, f, b, j):
+        if not self.is_unphased[j]:
+            return [self.overlaps(f, b, self.H[j] == a) for a in range(2)]
+        h = self.alleles(j)
+        by_allele = []
+        for a in range(2):
+            w = (match_probability(h, a) * (h != core.NONCOPY))[:, np.newaxis]
+            by_allele.append(self.overlaps(Factors(f.P * w, f.Q * w, f.is_phased), b))
+        return by_allele
 
     def overlaps(self, f, b, keep=slice(None)):
         """Return the products of the factors over the haplotypes to keep."""
@@ -417,6 +443,7 @@ def phase_impute(
     prob_mutation,
     *,
     scaffold=None,
+    unphased=None,
     max_rank=32,
     compression="svd",
 ):
@@ -439,6 +466,11 @@ def phase_impute(
         the scaffold does not depend on calls at uncertain sites, such as rare variants.
         By default, the scaffold is the sites with both alleles in the panel. The panel
         has no information about the phase of the others.
+    :param numpy.ndarray unphased: Sites at which the phase of the panel is not used, a
+        boolean array of size m. Haplotypes 2i and 2i + 1 of the panel must be from the
+        same individual. If they differ, each is taken to have either allele with
+        probability a half. This is for rare variants, such as singletons, whose
+        phase in the panel is often wrong. By default, all of the phase is used.
     :param int max_rank: Maximum number of components in the forward and backward
         variables. With "svd", those that are too small to matter are left out as well, so
         there are usually fewer. If None, keep all of them, so that the result is exact
@@ -464,12 +496,19 @@ def phase_impute(
     )
     has_both_alleles = np.any(H == 0, axis=1) & np.any(H == 1, axis=1)
     is_scaffold = check_scaffold(scaffold, g, has_both_alleles)
+    is_unphased = np.zeros(m, dtype=bool) if unphased is None else np.array(unphased)
+    if is_unphased.shape != (m,) or is_unphased.dtype != bool:
+        raise ValueError("Unphased must be a boolean array of size m.")
+    if np.any(is_unphased) and H.shape[1] % 2 == 1:
+        raise ValueError("An unphased panel must have two haplotypes per individual.")
     try:
-        smoother = _Smoother(H, g, is_scaffold, r, e, max_rank, compression)
+        smoother = _Smoother(
+            H, is_unphased, g, is_scaffold, r, e, max_rank, compression
+        )
         log_likelihood, pairs, same_phase = smoother.run()
     except ZeroLikelihoodError:
         # This can be the error of the compression.
-        smoother = _Smoother(H, g, is_scaffold, r, e, None, "svd")
+        smoother = _Smoother(H, is_unphased, g, is_scaffold, r, e, None, "svd")
         log_likelihood, pairs, same_phase = smoother.run()
 
     return make_result(
