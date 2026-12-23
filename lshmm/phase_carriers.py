@@ -32,6 +32,12 @@ from each other. This takes three steps.
    This is also what phases a variant with only one carrier.
 
 3. Rounds. Variants with more carriers are phased first, and then added to the scaffold.
+
+Sequencing reads can also be used, see read_links. For each carrier, they give the odds of
+the two phases, which multiply the weight of an assignment. This way, the reads of one
+carrier inform the phase of the others. In turn, the result of step 2 informs what the reads
+say about other variants of the same individual. The two are repeated in turn, each time
+without what came from the other (loopy belief propagation).
 """
 
 import dataclasses
@@ -40,6 +46,7 @@ import numba
 import numpy as np
 
 from lshmm import core, jit
+from lshmm.read_links import ReadLinks
 
 # The classes of T, from 5 to about 4,900 generations.
 TIMES = 5 * 1.5 ** np.arange(18)
@@ -60,6 +67,10 @@ SMALL = 1e-50
 # The distribution of T is estimated from this many haplotypes, chosen at random.
 NUM_HAPLOTYPES_EM = 200
 NUM_ITERATIONS_EM = 3
+# The number of times that the reads and the carriers inform each other in each round.
+NUM_ITERATIONS_READS = 3
+# The log odds from reads are at most this.
+MAX_LOG_ODDS = 20.0
 
 WORD_SIZE = 64
 # Multiplying a power of two by this number puts its exponent, permuted, in the top 6 bits.
@@ -80,6 +91,9 @@ class PhaseCarriersResult:
     * `site`, `individual`, and `probability` have an entry for each heterozygote that was
       phased, in order of site and then individual. The last is the probability that the
       rare allele is on the first haplotype of the individual.
+    * `pair` is of size (3, number of pairs), and has the individual and the two sites, in
+      order, of each pair of these that reads connect. `pair_probability` is the
+      probability that their rare alleles are on the same haplotype.
     """
 
     haplotypes: np.ndarray
@@ -87,6 +101,8 @@ class PhaseCarriersResult:
     site: np.ndarray
     individual: np.ndarray
     probability: np.ndarray
+    pair: np.ndarray
+    pair_probability: np.ndarray
 
     def first_haplotype_probability(self, individual, site):
         """
@@ -112,11 +128,23 @@ class PhaseCarriersResult:
         Return the probability that an individual has the rare alleles at two heterozygous
         sites on different haplotypes. The arguments can be arrays, for many pairs.
 
-        This takes the phases at the two sites to be independent given the scaffold.
+        This takes the phases at the two sites to be independent given the scaffold, unless
+        reads connect them.
         """
         p = self.first_haplotype_probability(individual, site_1)
         q = self.first_haplotype_probability(individual, site_2)
-        return p * (1 - q) + q * (1 - p)
+        result = p * (1 - q) + q * (1 - p)
+        if len(self.pair_probability) > 0:
+            m, num_individuals = len(self.haplotypes), self.haplotypes.shape[1] // 2
+            shape = (num_individuals, m, m)
+            keys = np.ravel_multi_index(self.pair, shape)
+            site_1, site_2 = np.minimum(site_1, site_2), np.maximum(site_1, site_2)
+            key = np.ravel_multi_index(
+                np.broadcast_arrays(individual, site_1, site_2), shape
+            )
+            k = np.minimum(np.searchsorted(keys, key), len(keys) - 1)
+            result = np.where(keys[k] == key, 1 - self.pair_probability[k], result)
+        return result
 
 
 def _get_exponent(x):
@@ -873,11 +901,14 @@ def _copy_all(
 _copy_all = jit.numba_njit(_copy_all, parallel=True)
 
 
-def _add_assignments(members, linked, copied, age, prob_error, expected, index):
+def _add_assignments(
+    members, linked, copied, age, prob_error, log_odds, expected, index
+):
     """
     Return the probability that each of the members has the allele on their first haplotype,
     by summing over their assignments. expected[d, y] is the probability that haplotype y
-    of carrier d has the allele, and is used for those who are not members. index is
+    of carrier d has the allele, and is used for those who are not members. log_odds is the
+    evidence from reads that each carrier has it on the first haplotype. index is
     temporary space, and must be -1 for all.
     """
     c = len(members)
@@ -887,10 +918,13 @@ def _add_assignments(members, linked, copied, age, prob_error, expected, index):
     # order of a Gray code, so that each differs from the one before in a single carrier.
     share = np.zeros((c, 2))
     unshared = np.zeros((c, 2))
+    from_reads = np.zeros((c, 2))
     # The change in the share of i, x when the allele moves from haplotype 0 to 1 of k.
     change = np.zeros((c, c, 2))
     for i in range(c):
         d = members[i]
+        from_reads[i, 0] = 1 / (1 + np.exp(-log_odds[d]))
+        from_reads[i, 1] = 1 / (1 + np.exp(log_odds[d]))
         for x in range(2):
             unshared[i, x] = 2 * prob_error * age[d, x] / (age[d, 0] + age[d, 1])
             for e in range(linked.shape[2]):
@@ -915,7 +949,9 @@ def _add_assignments(members, linked, copied, age, prob_error, expected, index):
         weight = 1.0
         for i in range(c):
             x = side[i]
-            weight *= unshared[i, x] + share[i, x] * max(0.0, 1 - share[i, 1 - x])
+            weight *= from_reads[i, x] * (
+                unshared[i, x] + share[i, x] * max(0.0, 1 - share[i, 1 - x])
+            )
         total += weight
         for i in range(c):
             if side[i] == 0:
@@ -992,13 +1028,14 @@ def _find_groups(linked, copied, is_het, size):
 _find_groups = jit.numba_njit(_find_groups)
 
 
-def _phase_site(linked, copied, age, is_het, prob_error):
+def _phase_site(linked, copied, age, is_het, prob_error, log_odds):
     """
     Return the probability that the rare allele is on the first haplotype of each carrier.
 
     copied[c, x, e] is the probability that haplotype x of carrier c copies the haplotype
     linked[c, x, e] of the others, as in _link_carriers. age is the expected T, of size
     (num, 2). A homozygous carrier has the allele on both, and only matters to the others.
+    log_odds is the evidence from reads, or 0.
 
     If there are too many carriers, start from a half for all, and update these several
     times. Each is updated by summing over the assignments of the carrier and the others
@@ -1014,7 +1051,7 @@ def _phase_site(linked, copied, age, is_het, prob_error):
         return result
     if len(hets) <= MAX_EXACT:
         result[hets] = _add_assignments(
-            hets, linked, copied, age, prob_error, expected, index
+            hets, linked, copied, age, prob_error, log_odds, expected, index
         )
         return result
     groups = _find_groups(linked, copied, is_het, GROUP_SIZE)
@@ -1022,7 +1059,7 @@ def _phase_site(linked, copied, age, is_het, prob_error):
         for d in hets:
             members = groups[d][groups[d] >= 0]
             result[d] = _add_assignments(
-                members, linked, copied, age, prob_error, expected, index
+                members, linked, copied, age, prob_error, log_odds, expected, index
             )[0]
         for d in hets:
             expected[d, 0] = result[d]
@@ -1034,7 +1071,16 @@ _phase_site = jit.numba_njit(_phase_site)
 
 
 def _phase_all(
-    linked, copied, offset, width, age, is_het, first_carrier, prob_error, probability
+    linked,
+    copied,
+    offset,
+    width,
+    age,
+    is_het,
+    first_carrier,
+    prob_error,
+    log_odds,
+    probability,
 ):
     for s in numba.prange(len(first_carrier) - 1):
         start, end = first_carrier[s], first_carrier[s + 1]
@@ -1049,13 +1095,49 @@ def _phase_all(
             age[start:end],
             is_het[start:end],
             prob_error,
+            log_odds[start:end],
         )
 
 
 _phase_all = jit.numba_njit(_phase_all, parallel=True)
 
 
-def _phase_round(S, position, rare, rare_position, settings):
+def _get_log_odds(p):
+    # Never exactly 0 or 1, so that the log odds are finite.
+    p = np.clip(p, 1e-15, 1 - 1e-15)
+    return np.log(p / (1 - p))
+
+
+def _get_block_evidence(links, block_error):
+    """Return the evidence of links, given that a block can be the wrong way around."""
+    p = 1 / (1 + np.exp(-links.get_evidence()))
+    return _get_log_odds((1 - block_error) * p + block_error * (1 - p))
+
+
+class _Reads:
+    """
+    The evidence from reads on some of the sites, as log odds that the rare allele is on the
+    first haplotype. In links, all log odds are for allele 1.
+    """
+
+    def __init__(self, links, sites, rare_allele, block_error):
+        self.links = links
+        self.block_error = block_error
+        self.sites = sites
+        self.sign = np.where(rare_allele[sites] == 1, 1, -1)
+
+    def get_evidence(self, k, individual):
+        i = self.links.find(self.sites[k], individual)
+        # The last is for those not in a block.
+        evidence = np.append(_get_block_evidence(self.links, self.block_error), 0)[i]
+        return np.clip(self.sign[k] * evidence, -MAX_LOG_ODDS, MAX_LOG_ODDS)
+
+    def set_message(self, k, individual, log_odds):
+        i = self.links.find(self.sites[k], individual)
+        self.links.log_odds[i[i >= 0]] = (self.sign[k] * log_odds)[i >= 0]
+
+
+def _phase_round(S, position, rare, rare_position, settings, reads=None):
     """
     Phase some of the variants onto a scaffold.
 
@@ -1065,6 +1147,7 @@ def _phase_round(S, position, rare, rare_position, settings):
         variants to phase.
     :param numpy.ndarray rare_position: For each variant, the number of scaffold sites
         before it.
+    :param _Reads reads: The evidence from reads, which is updated, or None.
     :return: The variant, individual, and probability of each heterozygote.
     """
     mu, prob_error, num_neighbours, grid_spacing = settings
@@ -1131,17 +1214,25 @@ def _phase_round(S, position, rare, rare_position, settings):
     run(prior, np.sort(haplotypes))
 
     probability = np.zeros(len(site))
-    _phase_all(
-        linked,
-        copied,
-        offset,
-        width,
-        age,
-        is_het,
-        first_carrier,
-        prob_error,
-        probability,
-    )
+    log_odds = np.zeros(len(site))
+    for _ in range(1 if reads is None else NUM_ITERATIONS_READS):
+        if reads is not None:
+            log_odds[is_het] = reads.get_evidence(site[is_het], individual[is_het])
+        _phase_all(
+            linked,
+            copied,
+            offset,
+            width,
+            age,
+            is_het,
+            first_carrier,
+            prob_error,
+            log_odds,
+            probability,
+        )
+        if reads is not None:
+            x = _get_log_odds(probability[is_het]) - log_odds[is_het]
+            reads.set_message(site[is_het], individual[is_het], x)
     return site[is_het], individual[is_het], probability[is_het]
 
 
@@ -1171,6 +1262,42 @@ def _fill_homozygotes(genotypes, haplotypes, sites):
 _fill_homozygotes = jit.numba_njit(_fill_homozygotes, parallel=True)
 
 
+def _link_reads(fragments, genotypes, H, is_scaffold, scaffold_error, prob_misleading):
+    """Check the fragments, and return their ReadLinks with the phase of the scaffold."""
+    m, num_individuals = genotypes.shape
+    if len(fragments) != num_individuals:
+        raise ValueError("There must be fragments, or None, for each individual.")
+    for i, x in enumerate(fragments):
+        if x is None or len(x.site) == 0:
+            continue
+        if np.min(x.site) < 0 or np.max(x.site) >= m:
+            raise ValueError(
+                "The sites of the fragments must be rows of the genotypes."
+            )
+        is_het = np.where(
+            is_scaffold[x.site],
+            H[x.site, 2 * i] != H[x.site, 2 * i + 1],
+            genotypes[x.site, i] == 1,
+        )
+        if not np.all(is_het):
+            raise ValueError("Fragments can only have heterozygotes of the individual.")
+    links = ReadLinks(fragments, ~is_scaffold, prob_misleading)
+    individual, site = np.divmod(links.key, m)
+    log_odds = _get_log_odds(1 - scaffold_error)
+    log_odds = np.where(H[site, 2 * individual] == 1, log_odds, -log_odds)
+    links.log_odds[:] = np.where(is_scaffold[site], log_odds, 0)
+    return links
+
+
+def _get_read_pairs(links, is_scaffold, rare_allele):
+    """Return pair and pair_probability of the PhaseCarriersResult."""
+    individual, site = np.divmod(links.key, links.num_sites)
+    first, second, same = links.get_pairs(~is_scaffold[site])
+    pair = np.stack([individual[first], site[first], site[second]])
+    is_swapped = rare_allele[pair[1]] != rare_allele[pair[2]]
+    return pair, np.where(is_swapped, 1 - same, same)
+
+
 def _is_in_range(array, lowest, highest):
     is_integer = np.issubdtype(array.dtype, np.integer)
     return is_integer and np.min(array) >= lowest and np.max(array) <= highest
@@ -1191,6 +1318,10 @@ def phase_carriers(
     min_copies=(6, 3, 1),
     num_neighbours=20,
     grid_spacing=0.05,
+    fragments=None,
+    prob_misleading=0.01,
+    scaffold_error=0.005,
+    block_error=0.005,
 ):
     """
     Phase the rare variants of a cohort of unrelated individuals, given its common variants
@@ -1222,6 +1353,15 @@ def phase_carriers(
     :param int num_neighbours: Each haplotype copies from this many with the longest matches
         to it around each point of a grid. The other carriers are always included.
     :param float grid_spacing: Distance between the points of the grid, in centimorgans.
+    :param list fragments: The sequencing reads of each individual that cover two or more of
+        its heterozygotes, from het_fragments_from_alignments. Those without reads can have
+        None. The sites are indexes into the rows of the genotypes.
+    :param float prob_misleading: Probability that a fragment says nothing about phase, for
+        example because it is in the wrong place, in addition to errors in the bases.
+    :param float scaffold_error: Probability that a heterozygote in the scaffold has the
+        wrong phase relative to those around it. This only affects the use of reads.
+    :param float block_error: Probability that this is so for all the heterozygotes in the
+        scaffold that reads connect to each other, at once.
     :return: The phased haplotypes, and the probability of each phase.
     :rtype: PhaseCarriersResult
     """
@@ -1261,6 +1401,14 @@ def phase_carriers(
     if num_neighbours < 1 or grid_spacing <= 0:
         raise ValueError("Number of neighbours and grid spacing must be positive.")
     settings = (prob_mutation, prob_error, num_neighbours, grid_spacing / 100)
+    links = None
+    if fragments is not None:
+        _check_probability(prob_misleading, "Probability of a misleading fragment")
+        _check_probability(scaffold_error, "Scaffold error")
+        _check_probability(block_error, "Block error")
+        links = _link_reads(
+            fragments, g, H, is_scaffold, scaffold_error, prob_misleading
+        )
 
     to_phase = np.flatnonzero(~is_scaffold)
     copies = np.sum(H, axis=1, dtype=np.int64)
@@ -1274,6 +1422,7 @@ def phase_carriers(
     copies = np.minimum(copies, copies_both - copies)
 
     result = []
+    is_scaffold_given = is_scaffold.copy()
     is_done = is_scaffold | (num_hets == 0)
     for least in min_copies:
         sites = np.flatnonzero(~is_done & (copies >= least))
@@ -1289,8 +1438,11 @@ def phase_carriers(
         # the common allele.
         for j in np.flatnonzero(copies_both[index] < 2 * num_individuals):
             S[j, S[j] == core.MISSING] = 1 - rare_allele[index[j]]
+        reads = (
+            None if links is None else _Reads(links, sites, rare_allele, block_error)
+        )
         k, i, p = _phase_round(
-            S, position[index], rare, np.searchsorted(index, sites), settings
+            S, position[index], rare, np.searchsorted(index, sites), settings, reads
         )
         j = sites[k]
         first = np.where(p > 0.5, rare_allele[j], 1 - rare_allele[j])
@@ -1304,10 +1456,26 @@ def phase_carriers(
     individual = np.concatenate([x[1] for x in result] or [np.zeros(0, dtype=np.int64)])
     probability = np.concatenate([x[2] for x in result] or [np.zeros(0)])
     order = np.lexsort((individual, site))
+    site, individual, probability = site[order], individual[order], probability[order]
+    pair, pair_probability = np.zeros((3, 0), dtype=np.int64), np.zeros(0)
+    if links is not None:
+        # Update those of the first rounds with what the later ones say about the others in
+        # their blocks.
+        k = links.find(site, individual)
+        log_odds = links.log_odds + _get_block_evidence(links, block_error)
+        log_odds = log_odds[k[k >= 0]]
+        log_odds = np.where(rare_allele[site[k >= 0]] == 1, log_odds, -log_odds)
+        probability[k >= 0] = 1 / (1 + np.exp(-log_odds))
+        first = np.where(probability > 0.5, rare_allele[site], 1 - rare_allele[site])
+        H[site, 2 * individual] = first
+        H[site, 2 * individual + 1] = 1 - first
+        pair, pair_probability = _get_read_pairs(links, is_scaffold_given, rare_allele)
     return PhaseCarriersResult(
         haplotypes=H,
         rare_allele=rare_allele,
-        site=site[order],
-        individual=individual[order],
-        probability=probability[order],
+        site=site,
+        individual=individual,
+        probability=probability,
+        pair=pair,
+        pair_probability=pair_probability,
     )

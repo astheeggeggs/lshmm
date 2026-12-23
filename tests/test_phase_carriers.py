@@ -100,7 +100,7 @@ def copying_posterior(S, position, h, before, prior, mu, blocks=None):
     return copied, np.bincount(t, p, minlength=len(TIMES))
 
 
-def sum_over_assignments(copied, age, is_het, prob_error):
+def sum_over_assignments(copied, age, is_het, prob_error, log_odds=None):
     """Return the probability that each heterozygote has the allele on haplotype 0."""
     num = len(is_het)
     hets = np.flatnonzero(is_het)
@@ -115,6 +115,8 @@ def sum_over_assignments(copied, age, is_het, prob_error):
             weight *= 2 * prob_error * age[i, x] / np.sum(age[i]) + c[x] * (
                 1 - c[1 - x]
             )
+            if log_odds is not None:
+                weight *= np.exp(log_odds[i] * (x == 0))
         total += weight
         first[hets] += weight * (np.array(sides) == 0)
     return np.where(is_het, first / total, 0.5)
@@ -150,9 +152,14 @@ class TestPhaseSite:
             copied = simulate_copying(rng, num)
             age = rng.uniform(5, 1000, size=(num, 2))
             is_het = np.arange(num) >= num_homs
-            p = module._phase_site(*list_links(copied), age, is_het, prob_error)
-            expected = sum_over_assignments(copied, age, is_het, prob_error)
-            np.testing.assert_allclose(p, expected, atol=1e-5)
+            for log_odds in (np.zeros(num), rng.normal(0, 3, size=num)):
+                p = module._phase_site(
+                    *list_links(copied), age, is_het, prob_error, log_odds
+                )
+                expected = sum_over_assignments(
+                    copied, age, is_het, prob_error, log_odds
+                )
+                np.testing.assert_allclose(p, expected, atol=1e-5)
 
     def test_unlinked_groups(self):
         # With no links between groups, each can be phased on its own.
@@ -165,13 +172,16 @@ class TestPhaseSite:
         age = rng.uniform(5, 1000, size=(num, 2))
         order = rng.permutation(num)
         expected = np.zeros(num)
+        log_odds = rng.normal(0, 2, size=num)
         is_het = np.arange(num) != order[0]
         for i in range(num_groups):
             group = order[i * size : (i + 1) * size]
             x = simulate_copying(rng, size)
             copied[np.ix_(group, [0, 1], group, [0, 1])] = x
-            expected[group] = sum_over_assignments(x, age[group], is_het[group], 1e-3)
-        p = module._phase_site(*list_links(copied), age, is_het, 1e-3)
+            expected[group] = sum_over_assignments(
+                x, age[group], is_het[group], 1e-3, log_odds[group]
+            )
+        p = module._phase_site(*list_links(copied), age, is_het, 1e-3, log_odds)
         np.testing.assert_allclose(p, expected, atol=1e-5)
 
     def test_linked_groups(self):
@@ -188,7 +198,7 @@ class TestPhaseSite:
             copied[i, side[i], others, side[others]] += 0.7 * weights
         age = np.ones((num, 2))
         is_het = np.ones(num, dtype=bool)
-        p = module._phase_site(*list_links(copied), age, is_het, 1e-3)
+        p = module._phase_site(*list_links(copied), age, is_het, 1e-3, np.zeros(num))
         expected = sum_over_assignments(copied, age, is_het, 1e-3)
         np.testing.assert_array_equal(p > 0.5, side == 0)
         np.testing.assert_allclose(p, expected, atol=0.02)
@@ -201,15 +211,18 @@ class TestPhaseSite:
         linked[:, 0, 0] = 2 * ((np.arange(num) + 1) % num)
         copied[:, 0, 0] = 0.5
         p = module._phase_site(
-            linked, copied, np.ones((num, 2)), np.ones(num, bool), 1e-5
+            linked, copied, np.ones((num, 2)), np.ones(num, bool), 1e-5, np.zeros(num)
         )
         assert np.all(p > 0.99)
 
     def test_single_carrier(self):
         copied = np.zeros((1, 2, 1, 2))
         age = np.array([[30.0, 10.0]])
-        p = module._phase_site(*list_links(copied), age, np.array([True]), 1e-5)
-        np.testing.assert_allclose(p, 0.75)
+        for log_odds, expected in ((0, 0.75), (np.log(5), 15 / 16)):
+            p = module._phase_site(
+                *list_links(copied), age, np.array([True]), 1e-5, np.array([log_odds])
+            )
+            np.testing.assert_allclose(p, expected)
 
 
 class TestBits:
