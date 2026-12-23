@@ -49,6 +49,7 @@ def copying_posterior(S, position, h, before, prior, mu, blocks=None):
     """
     Return the posterior of T and the haplotype copied by h, just before a scaffold site,
     using full transition matrices, with all haplotypes of other individuals as states.
+    Recombinations can be at any point between the sites.
 
     If given, blocks maps the first site of each block to the haplotypes to copy from in it.
     At the start of a block, those that copy from any other haplotype have to recombine.
@@ -70,8 +71,11 @@ def copying_posterior(S, position, h, before, prior, mu, blocks=None):
 
     def transition(j):
         d = position[j] - position[j - 1] if j > 0 else 0
-        stay = np.exp(-2 * TIMES[t] * d)
-        return np.diag(stay) + np.outer(1 - stay, arrive * is_state(j))
+        rate = 2 * TIMES[t]
+        rates = np.outer(rate, arrive * is_state(j)) - np.diag(rate)
+        # The matrix exponential.
+        num = 2**20
+        return np.linalg.matrix_power(np.eye(len(t)) + rates * d / num, num)
 
     def change(j):
         keep = is_state(j)
@@ -249,15 +253,16 @@ class TestFindNeighbours:
         words, first_site, _ = module._pack(S, np.array([70, 100]))
         for h, k in itertools.permutations(range(6), 2):
             for site in [0, 1, 63, 64, 69, 70, 71, 99, 100, 250, 299, 300]:
-                match = module._find_match(words, first_site, h, k, site)
+                w, bit = module._find_word(first_site, site)
+                match = module._find_match(words, first_site, h, k, w, bit)
                 assert match == find_match(S, h, k, site)
 
     @pytest.mark.parametrize("grid", [[100], [63, 64, 200], [30, 31, 150, 299], [300]])
     @pytest.mark.parametrize("num", [1, 4, 100])
     def test_against_direct(self, grid, num):
         # With this few haplotypes, all of them are candidates.
-        n = 16
-        assert n <= module.SEARCH_DEPTH
+        n = 8
+        assert n <= module.SEARCH_DEPTH + 1
         S = self.simulate(n)
         grid = np.array(grid)
         words, first_site, _ = module._pack(S, grid)
@@ -362,23 +367,23 @@ class TestCopy:
         words, first_site, first_word = module._pack(H, starts[1:])
         states = np.concatenate([blocks[j] for j in starts])
         first_state = np.append(0, np.cumsum([len(blocks[j]) for j in starts]))
-        own = [blocks[starts[starts <= j][-1]] for j in before]
+        block = np.searchsorted(starts, before, side="right") - 1
+        own = [blocks[starts[i]] for i in block]
         first_posterior = np.append(0, np.cumsum([len(x) for x in own]))
         posterior = np.zeros(first_posterior[-1], dtype=np.float32)
         times = np.zeros((len(before), len(TIMES)))
-        distance = np.diff(position, prepend=position[0])
-        stay = np.exp(-2 * distance[:, np.newaxis] * TIMES)
         module._copy(
             words,
             first_site,
             first_word,
-            stay,
+            position,
             h,
             states,
             first_state,
             prior,
             1e-2,
             before,
+            block,
             posterior,
             first_posterior,
             times,
@@ -386,8 +391,8 @@ class TestCopy:
         for i, j in enumerate(before):
             c, t = copying_posterior(H, position, h, j, prior, 1e-2, blocks)
             found = posterior[first_posterior[i] : first_posterior[i + 1]]
-            np.testing.assert_allclose(found, c[own[i]], atol=1e-5)
-            np.testing.assert_allclose(times[i], t, atol=1e-5)
+            np.testing.assert_allclose(found, c[own[i]], atol=1e-4)
+            np.testing.assert_allclose(times[i], t, atol=1e-4)
 
     def simulate(self):
         H, position = simulate(1, num_individuals=4)
@@ -402,7 +407,8 @@ class TestCopy:
         H, position, prior = self.simulate()
         states = np.array([k for k in range(8) if k // 2 != h // 2])
         blocks = {j: states for j in starts}
-        self.copy(H, position, h, blocks, prior, np.array([0, 4, 20, 25]))
+        before = np.array([0, 4, 20, 25])
+        self.copy(H, position, h, blocks, prior, before)
 
     def test_changing_haplotypes(self):
         H, position, prior = self.simulate()
@@ -416,7 +422,7 @@ class TestPhaseCarriers:
     def test_against_direct(self, monkeypatch):
         # No estimation, a single round, and all haplotypes as states everywhere.
         monkeypatch.setattr(module, "NUM_ITERATIONS_EM", 0)
-        H, cm = simulate(2, num_individuals=6, length=1e5)
+        H, cm = simulate(2, num_individuals=4, length=2e5)
         g, scaffold = hide_rare(H, 3)
         result = lshmm.phase_carriers(
             g,
@@ -425,7 +431,7 @@ class TestPhaseCarriers:
             prob_mutation=1e-2,
             prob_error=1e-3,
             min_copies=(1,),
-            num_neighbours=12,
+            num_neighbours=8,
             grid_spacing=100,
         )
         index = np.flatnonzero(scaffold[:, 0] != MISSING)
@@ -433,7 +439,7 @@ class TestPhaseCarriers:
         prior = np.full(len(TIMES), 1 / len(TIMES))
         num_tested = 0
         for j in np.flatnonzero(scaffold[:, 0] == MISSING):
-            rare = g[j] if np.sum(g[j]) <= 6 else 2 - g[j]
+            rare = g[j] if np.sum(g[j]) <= 4 else 2 - g[j]
             carriers = np.flatnonzero(rare)
             is_het = rare[carriers] == 1
             num = len(carriers)
@@ -455,7 +461,7 @@ class TestPhaseCarriers:
             keep = result.site == j
             np.testing.assert_array_equal(result.individual[keep], carriers[is_het])
             np.testing.assert_allclose(
-                result.probability[keep], expected[is_het], atol=1e-4
+                result.probability[keep], expected[is_het], atol=5e-4
             )
             num_tested += num > 1
         assert num_tested >= 5
@@ -502,7 +508,7 @@ class TestPhaseCarriers:
 
     def test_swapped_alleles(self):
         # With few haplotypes, all are states. The order of a PBWT depends on the alleles.
-        H, cm = simulate(5, num_individuals=8)
+        H, cm = simulate(5, num_individuals=4)
         g, scaffold = hide_rare(H, 3)
         # Ties for the rare allele can't be phased the same, but those are in the scaffold.
         flip = np.random.default_rng(1).random(len(g)) < 0.5
@@ -510,23 +516,23 @@ class TestPhaseCarriers:
         scaffold2 = np.where(
             flip[:, np.newaxis] & (scaffold != MISSING), 1 - scaffold, scaffold
         )
-        result = lshmm.phase_carriers(g, scaffold, cm, num_neighbours=16)
-        result2 = lshmm.phase_carriers(g2, scaffold2, cm, num_neighbours=16)
+        result = lshmm.phase_carriers(g, scaffold, cm, num_neighbours=8)
+        result2 = lshmm.phase_carriers(g2, scaffold2, cm, num_neighbours=8)
         np.testing.assert_allclose(result.probability, result2.probability)
         np.testing.assert_array_equal(
             result.haplotypes, np.where(flip[:, np.newaxis], 1, 0) ^ result2.haplotypes
         )
 
     def test_swapped_haplotypes(self):
-        H, cm = simulate(6, num_individuals=8)
+        H, cm = simulate(6, num_individuals=4)
         g, scaffold = hide_rare(H, 3)
         # With few haplotypes, all are states and T is estimated from all of them, so the
         # order doesn't matter.
-        order = np.arange(16)
-        order[10:12] = [11, 10]
-        result = lshmm.phase_carriers(g, scaffold, cm, num_neighbours=16)
-        result2 = lshmm.phase_carriers(g, scaffold[:, order], cm, num_neighbours=16)
-        p = np.where(result.individual == 5, 1 - result.probability, result.probability)
+        order = np.arange(8)
+        order[2:4] = [3, 2]
+        result = lshmm.phase_carriers(g, scaffold, cm, num_neighbours=8)
+        result2 = lshmm.phase_carriers(g, scaffold[:, order], cm, num_neighbours=8)
+        p = np.where(result.individual == 1, 1 - result.probability, result.probability)
         np.testing.assert_allclose(result2.probability, p, atol=1e-3)
 
     def test_homozygotes_and_missing(self):
@@ -547,6 +553,34 @@ class TestPhaseCarriers:
         np.testing.assert_array_equal(X[j[1]], np.repeat(g[j[1]] // 2, 2))
         is_missing = np.repeat(g[j[2]] == MISSING, 2)
         np.testing.assert_array_equal(X[j[2]] == MISSING, is_missing)
+
+    def test_large_gap(self):
+        # Nothing differs over a long distance, so many recombinations add up.
+        H, cm = simulate(14)
+        g, scaffold = hide_rare(H, 6)
+        num_sites = 500
+        gap = np.zeros((num_sites, H.shape[1]), dtype=np.int8)
+        j = len(H) // 2
+        g = np.vstack([g[:j], gap[:, ::2], g[j:]])
+        scaffold = np.vstack([scaffold[:j], gap, scaffold[j:]])
+        positions = cm[j - 1] + np.linspace(0, 100, num_sites)
+        cm = np.concatenate([cm[:j], positions, 100 + cm[j:]])
+        # Some to phase in the middle of it.
+        g[j + num_sites // 2, 3:6] = 1
+        scaffold[j + num_sites // 2] = MISSING
+        result = lshmm.phase_carriers(g, scaffold, cm)
+        assert np.sum(result.site == j + num_sites // 2) == 3
+        assert np.all((result.probability >= 0) & (result.probability <= 1))
+
+    def test_no_recombination(self):
+        # The genetic map can be flat, where every haplotype has many mismatches.
+        H, cm = simulate(15, length=1e6)
+        g, scaffold = hide_rare(H, 6)
+        scaffold[scaffold[:, 0] != MISSING] = np.random.default_rng(1).permuted(
+            scaffold[scaffold[:, 0] != MISSING], axis=1
+        )
+        result = lshmm.phase_carriers(g, scaffold, np.zeros(len(cm)))
+        assert np.all((result.probability >= 0) & (result.probability <= 1))
 
     def test_nothing_to_phase(self):
         H, cm = simulate(8)

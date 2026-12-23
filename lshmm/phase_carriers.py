@@ -44,7 +44,7 @@ from lshmm import core, jit
 # The classes of T, from 5 to about 4,900 generations.
 TIMES = 5 * 1.5 ** np.arange(18)
 # How far to look for long matches on either side in the order of the PBWT.
-SEARCH_DEPTH = 16
+SEARCH_DEPTH = 8
 # A haplotype copies from at most this many of those of the other carriers of a variant.
 MAX_LINKED = 40
 # With up to this many heterozygous carriers, all assignments are added up. Otherwise, only
@@ -52,6 +52,11 @@ MAX_LINKED = 40
 MAX_EXACT = 12
 GROUP_SIZE = 8
 NUM_ITERATIONS_GROUPS = 5
+# The largest and smallest distance that a transition can be over, in Morgans.
+STEP = 2e-5
+MIN_STEP = 1e-8
+# Probabilities are normalised when they get smaller than this.
+SMALL = 1e-50
 # The distribution of T is estimated from this many haplotypes, chosen at random.
 NUM_HAPLOTYPES_EM = 200
 NUM_ITERATIONS_EM = 3
@@ -208,15 +213,23 @@ def _sort_haplotypes(S, grid):
 _sort_haplotypes = jit.numba_njit(_sort_haplotypes, parallel=True)
 
 
-def _find_match(words, first_site, h, k, site):
+def _find_word(first_site, site):
+    """Return the word that has a site, and which bit it is."""
+    w = np.searchsorted(first_site, site, side="right") - 1
+    return w, np.uint64(site - first_site[w])
+
+
+_find_word = jit.numba_njit(_find_word)
+
+
+def _find_match(words, first_site, h, k, w, bit):
     """
     Return where the match between haplotypes h and k around a site ends on each side, with one
     mismatch allowed on each: the second site to differ before the site given, or -1, and
-    the second from that site on, or the number of sites.
+    the second from that site on, or the number of sites. The site is given by its word
+    and its bit in it, as in _find_word.
     """
     num_words = words.shape[1]
-    w = np.searchsorted(first_site, site, side="right") - 1
-    bit = np.uint64(site - first_site[w])
     x = y = np.uint64(0)
     if w < num_words:
         z = words[h, w] ^ words[k, w]
@@ -297,6 +310,7 @@ def _find_neighbours(words, first_site, grid, order, rank, h, num_neighbours):
     result = np.full((len(grid), num_neighbours, 3), -1, dtype=np.int64)
     last_seen = np.full(n, -1, dtype=np.int32)
     for i in range(len(grid)):
+        w, bit = _find_word(first_site, grid[i])
         num = 0
         for q in range(max(0, i - 1), min(len(grid), i + 2)):
             for d in range(2):
@@ -305,13 +319,13 @@ def _find_neighbours(words, first_site, grid, order, rank, h, num_neighbours):
                     k = order[d, q, s]
                     if k // 2 != h // 2 and last_seen[k] != i:
                         last_seen[k] = i
-                        left, right = _find_match(words, first_site, h, k, grid[i])
+                        left, right = _find_match(words, first_site, h, k, w, bit)
                         num = _keep_longest(result[i], num, k, left, right)
         if i > 0:
             for k in result[i - 1, :, 0]:
                 if k >= 0 and last_seen[k] != i:
                     last_seen[k] = i
-                    left, right = _find_match(words, first_site, h, k, grid[i])
+                    left, right = _find_match(words, first_site, h, k, w, bit)
                     num = _keep_longest(result[i], num, k, left, right)
     return result
 
@@ -417,19 +431,140 @@ def _apply(f, a, b, out):
 _apply = jit.numba_njit(_apply)
 
 
-def _emit(f, e, total):
-    """Multiply by the emission probabilities and normalise, and update the totals."""
+def _get_steps(position, arrive, num_states, start, end):
+    """
+    Return the number of transitions to use between scaffold sites start - 1 and end - 1.
+    For each class of T, return the probability of no recombination in each of these, and
+    of being in one of the states after a recombination, given that there was one.
+
+    The second has a correction for more recombinations in the rest of the transition,
+    which is on average half of it.
+
+    All transitions are the same, and at most STEP long. This is far fewer than one for
+    each site where these are dense. There is always at least one, of a minimum length, so
+    that no haplotype is ever ruled out, even if the genetic map is flat.
+    """
+    distance = max(MIN_STEP, position[end - 1] - position[max(start - 1, 0)])
+    num_steps = int(np.ceil(distance / STEP))
+    half = np.exp(-distance / num_steps * TIMES)
+    again = num_states * np.sum(arrive * (1 - half))
+    return num_steps, half**2, arrive * half / (1 - again)
+
+
+_get_steps = jit.numba_njit(_get_steps)
+
+
+def _normalise(a, b, total):
+    """Scale an update as in _apply, and the total of each row after it, to add up to 1."""
+    scale = 1 / np.sum(total)
+    a *= scale
+    b *= scale
+    total *= scale
+
+
+_normalise = jit.numba_njit(_normalise)
+
+
+def _move_forwards(position, arrive, a, b, total, num_states, start, end):
+    """
+    Add the transitions into sites from start to end to an update as in _apply, and update
+    the total of each row. These are normalised, because every recombination loses the
+    share of those to haplotypes that are not in the block.
+    """
+    if start == end:
+        return
+    num_steps, stay, arrive = _get_steps(position, arrive, num_states, start, end)
+    for _ in range(num_steps):
+        moved = 0.0
+        for t in range(len(stay)):
+            moved += total[t] * (1 - stay[t])
+        for t in range(len(stay)):
+            y = moved * arrive[t]
+            a[t] *= stay[t]
+            b[t] = b[t] * stay[t] + y
+            total[t] = total[t] * stay[t] + num_states * y
+        if moved < SMALL:
+            _normalise(a, b, total)
+    _normalise(a, b, total)
+
+
+_move_forwards = jit.numba_njit(_move_forwards, fastmath=True)
+
+
+def _move_backwards(position, arrive, a, b, total, num_states, start, end):
+    """As in _move_forwards, for the backwards variable and in the opposite order."""
+    if start == end:
+        return
+    num_steps, stay, arrive = _get_steps(position, arrive, num_states, start, end)
+    for _ in range(num_steps):
+        moved = 0.0
+        for t in range(len(stay)):
+            moved += total[t] * arrive[t]
+        for t in range(len(stay)):
+            y = moved * (1 - stay[t])
+            a[t] *= stay[t]
+            b[t] = b[t] * stay[t] + y
+            total[t] = total[t] * stay[t] + num_states * y
+        if moved < SMALL:
+            _normalise(a, b, total)
+    _normalise(a, b, total)
+
+
+_move_backwards = jit.numba_njit(_move_backwards, fastmath=True)
+
+
+def _find_informative(words, first_site, first_word, h, states, first_state):
+    """
+    Return the sites at which some of the haplotypes to copy from in the block differ from
+    haplotype h, in order, and where those in each block start.
+    """
+    result = []
+    first = np.zeros(len(first_word), dtype=np.int64)
+    for block in range(len(first_word) - 1):
+        own = states[first_state[block] : first_state[block + 1]]
+        for w in range(first_word[block], first_word[block + 1]):
+            differs = np.uint64(0)
+            for k in own:
+                differs |= words[k, w] ^ words[h, w]
+            while differs != 0:
+                bit = _find_lowest(differs)
+                differs ^= np.uint64(1) << np.uint64(bit)
+                result.append(first_site[w] + bit)
+        first[block + 1] = len(result)
+    return np.array(result, dtype=np.int64), first
+
+
+_find_informative = jit.numba_njit(_find_informative)
+
+
+def _get_emission(words, first_site, site, h, states, mu, e):
+    """Fill in the emission probability at a site for each haplotype to copy from."""
+    w, bit = _find_word(first_site, site)
+    for k in range(len(states)):
+        differs = ((words[states[k], w] ^ words[h, w]) >> bit) & np.uint64(1)
+        e[k] = mu if differs else 1 - mu
+
+
+_get_emission = jit.numba_njit(_get_emission)
+
+
+def _emit(f, a, b, e, total):
+    """
+    Apply an update as in _apply, multiply by the emission probabilities, and fill in the
+    total of each row. Set the next update to be what normalises them.
+    """
     for t in range(len(f)):
+        x, y = np.float32(a[t]), np.float32(b[t])
         s = np.float32(0)
         for k in range(f.shape[1]):
-            f[t, k] *= e[k]
-            s += f[t, k]
+            v = (f[t, k] * x + y) * e[k]
+            f[t, k] = v
+            s += v
         total[t] = s
     scale = 1 / np.sum(total)
     total *= scale
-    for t in range(len(f)):
-        for k in range(f.shape[1]):
-            f[t, k] *= np.float32(scale)
+    a[:] = scale
+    b[:] = 0
 
 
 # Changing the order of the sums makes this several times faster.
@@ -477,163 +612,21 @@ def _change_states(f, states, new_states, arrive, is_forwards):
 _change_states = jit.numba_njit(_change_states)
 
 
-def _copy(
-    words,
-    first_site,
-    first_word,
-    stay,
-    h,
-    states,
-    first_state,
-    prior,
-    mu,
-    before,
-    posterior,
-    first_posterior,
-    times,
-):
-    """
-    Run the forwards and backwards algorithms for haplotype h. In each block it copies from
-    a list of haplotypes, as in _list_states.
-
-    stay[j, t] is the probability of no recombination in the interval before site j, with T
-    in class t.
-
-    For each of a list of places along the scaffold, fill in the posterior probabilities of
-    the haplotypes copied and of the classes of T. Place i is just before the scaffold
-    site before[i]. These must be in increasing order. The haplotypes are those of the block
-    with this site, and their probabilities start from first_posterior[i] in posterior.
-
-    At most sites none of the haplotypes differs from h, because most variants are rare. The
-    emission is then the same for all states, and the update is of the form x -> a * x + b,
-    where a and b depend only on the class of T. These are combined, and only
-    applied to all states at the next site where some differ, the next place, or the end
-    of the block.
-    """
-    n = len(words)
-    m = len(stay)
-    num_blocks = len(first_word) - 1
-    num_times = len(TIMES)
-    num_places = len(before)
-    # A new state after a recombination, of which there are more with older ancestors.
-    arrive = prior * TIMES
-    arrive = arrive / np.sum(arrive) / (n - 2)
-    match = np.float32(1 - mu)
-    mismatch = np.float32(mu)
-    a = np.ones(num_times)
-    b = np.zeros(num_times)
-    # The sum over the haplotypes for each class of T.
-    total = prior.copy()
-    longest = np.max(np.diff(first_state))
-    e = np.zeros(longest, dtype=np.float32)
-    x = np.zeros(longest, dtype=np.uint64)
-    F = np.zeros(num_times * first_posterior[-1], dtype=np.float32)
-
-    num_states = first_state[1]
-    f = np.zeros((num_times, num_states), dtype=np.float32)
-    for t in range(num_times):
-        f[t] = prior[t] / num_states
-    i = 0
-    for block in range(num_blocks):
-        own = states[first_state[block] : first_state[block + 1]]
-        num_states = len(own)
-        if block > 0:
-            old = states[first_state[block - 1] : first_state[block]]
-            f, total = _change_states(f, old, own, arrive, True)
-        for w in range(first_word[block], first_word[block + 1]):
-            differs = np.uint64(0)
-            for k in range(num_states):
-                x[k] = words[own[k], w] ^ words[h, w]
-                differs |= x[k]
-            for j in range(first_site[w], first_site[w + 1]):
-                while i < num_places and before[i] == j:
-                    out = F[num_times * first_posterior[i] :][: num_times * num_states]
-                    _apply(f, a, b, out.reshape((num_times, num_states)))
-                    i += 1
-                moved = 0.0
-                for t in range(num_times):
-                    moved += total[t] * (1 - stay[j, t])
-                for t in range(num_times):
-                    y = moved * arrive[t]
-                    a[t] *= stay[j, t]
-                    b[t] = b[t] * stay[j, t] + y
-                    total[t] = total[t] * stay[j, t] + num_states * y
-                bit = np.uint64(j - first_site[w])
-                if (differs >> bit) & np.uint64(1):
-                    for k in range(num_states):
-                        e[k] = mismatch if (x[k] >> bit) & np.uint64(1) else match
-                    _apply(f, a, b, f)
-                    _emit(f, e, total)
-                    a[:] = 1
-                    b[:] = 0
-        if block == num_blocks - 1:
-            while i < num_places:  # Those after the last site.
-                out = F[num_times * first_posterior[i] :][: num_times * num_states]
-                _apply(f, a, b, out.reshape((num_times, num_states)))
-                i += 1
-        _apply(f, a, b, f)
-        a[:] = 1
-        b[:] = 0
-
-    # From here, f is the backwards variable.
-    f[:] = 1
-    total[:] = num_states
-    i = num_places - 1
-    for block in range(num_blocks - 1, -1, -1):
-        own = states[first_state[block] : first_state[block + 1]]
-        num_states = len(own)
-        if block < num_blocks - 1:
-            old = states[first_state[block + 1] : first_state[block + 2]]
-            f, total = _change_states(f, old, own, arrive, False)
-        g = np.zeros((num_times, num_states), dtype=np.float32)
-        while i >= 0 and before[i] == m:
-            _combine(F, f, a, b, g, i, first_posterior, posterior, times)
-            i -= 1
-        for w in range(first_word[block + 1] - 1, first_word[block] - 1, -1):
-            differs = np.uint64(0)
-            for k in range(num_states):
-                x[k] = words[own[k], w] ^ words[h, w]
-                differs |= x[k]
-            for j in range(first_site[w + 1], first_site[w], -1):
-                bit = np.uint64(j - 1 - first_site[w])
-                if (differs >> bit) & np.uint64(1):
-                    for k in range(num_states):
-                        e[k] = mismatch if (x[k] >> bit) & np.uint64(1) else match
-                    _apply(f, a, b, f)
-                    _emit(f, e, total)
-                    a[:] = 1
-                    b[:] = 0
-                moved = 0.0
-                for t in range(num_times):
-                    moved += total[t] * arrive[t]
-                for t in range(num_times):
-                    y = moved * (1 - stay[j - 1, t])
-                    a[t] *= stay[j - 1, t]
-                    b[t] = b[t] * stay[j - 1, t] + y
-                    total[t] = total[t] * stay[j - 1, t] + num_states * y
-                while i >= 0 and before[i] == j - 1:
-                    _combine(F, f, a, b, g, i, first_posterior, posterior, times)
-                    i -= 1
-        _apply(f, a, b, f)
-        a[:] = 1
-        b[:] = 0
-
-
-def _combine(F, f, a, b, g, i, first_posterior, posterior, times):
+def _combine(F, f, a, b, i, first_posterior, posterior, times):
     """
     Fill in the posterior probabilities at place i from the forwards variables, and the
-    backwards variable with an update still to apply. g is used as temporary space.
+    backwards variable with an update still to apply, as in _apply.
     """
-    _apply(f, a, b, g)
     num_times, num_states = f.shape
     start = first_posterior[i]
     out = posterior[start : start + num_states]
     total = 0.0
     for t in range(num_times):
         row = F[num_times * start + t * num_states :][:num_states]
+        x, y = np.float32(a[t]), np.float32(b[t])
         total_time = np.float32(0)
         for k in range(num_states):
-            v = row[k] * g[t, k]
+            v = row[k] * (f[t, k] * x + y)
             total_time += v
             out[k] += v
         times[i, t] = total_time
@@ -645,6 +638,123 @@ def _combine(F, f, a, b, g, i, first_posterior, posterior, times):
 
 
 _combine = jit.numba_njit(_combine, fastmath=True)
+
+
+def _copy(
+    words,
+    first_site,
+    first_word,
+    position,
+    h,
+    states,
+    first_state,
+    prior,
+    mu,
+    before,
+    block_of_place,
+    posterior,
+    first_posterior,
+    times,
+):
+    """
+    Run the forwards and backwards algorithms for haplotype h. In each block it copies from
+    a list of haplotypes, as in _list_states.
+
+    For each of a list of places along the scaffold, fill in the posterior probabilities of
+    the haplotypes copied and of the classes of T. Place i is just before the scaffold
+    site before[i], and uses the haplotypes of block_of_place[i]. These must be in increasing
+    order. The probabilities of the haplotypes start from first_posterior[i] in posterior.
+
+    At most sites none of the haplotypes differs from h, because most variants are rare. The
+    emission is then the same for all states, and the update is of the form x -> a * x + b,
+    where a and b depend only on the class of T. These are combined, and only
+    applied to all states at the next site where some differ, the next place, or the end
+    of the block.
+    """
+    n = len(words)
+    m = first_site[-1]
+    num_blocks = len(first_word) - 1
+    num_times = len(TIMES)
+    num_places = len(before)
+    # A new state after a recombination, of which there are more with older ancestors.
+    arrive = prior * TIMES
+    arrive = arrive / np.sum(arrive) / (n - 2)
+    informative, first_informative = _find_informative(
+        words, first_site, first_word, h, states, first_state
+    )
+    e = np.zeros(np.max(np.diff(first_state)), dtype=np.float32)
+    F = np.zeros(num_times * first_posterior[-1], dtype=np.float32)
+    a = np.ones(num_times)
+    b = np.zeros(num_times)
+
+    f = np.zeros((num_times, first_state[1]), dtype=np.float32)
+    for t in range(num_times):
+        f[t] = prior[t] / first_state[1]
+    # The sum over the haplotypes for each class of T.
+    total = prior.copy()
+    # All sites before this one are included, some of them in the update still to apply.
+    j = 0
+    i = 0
+    for block in range(num_blocks):
+        own = states[first_state[block] : first_state[block + 1]]
+        num_states = len(own)
+        end = first_site[first_word[block + 1]]
+        if block > 0:
+            old = states[first_state[block - 1] : first_state[block]]
+            f, total = _change_states(f, old, own, arrive, True)
+        for q in range(first_informative[block], first_informative[block + 1] + 1):
+            is_last = q == first_informative[block + 1]
+            site = end if is_last else informative[q]
+            while i < num_places and block_of_place[i] == block and before[i] <= site:
+                _move_forwards(position, arrive, a, b, total, num_states, j, before[i])
+                j = before[i]
+                out = F[num_times * first_posterior[i] :][: num_times * num_states]
+                _apply(f, a, b, out.reshape((num_times, num_states)))
+                i += 1
+            if not is_last:
+                _move_forwards(position, arrive, a, b, total, num_states, j, site + 1)
+                j = site + 1
+                _get_emission(words, first_site, site, h, own, mu, e)
+                _emit(f, a, b, e, total)
+        _move_forwards(position, arrive, a, b, total, num_states, j, end)
+        j = end
+        _apply(f, a, b, f)
+        a[:] = 1
+        b[:] = 0
+
+    # From here, f is the backwards variable, and all sites from j on are included.
+    f[:] = 1
+    total[:] = num_states
+    i = num_places - 1
+    for block in range(num_blocks - 1, -1, -1):
+        own = states[first_state[block] : first_state[block + 1]]
+        num_states = len(own)
+        start = first_site[first_word[block]]
+        if block < num_blocks - 1:
+            old = states[first_state[block + 1] : first_state[block + 2]]
+            f, total = _change_states(f, old, own, arrive, False)
+        for q in range(
+            first_informative[block + 1] - 1, first_informative[block] - 2, -1
+        ):
+            is_last = q < first_informative[block]
+            site = start - 1 if is_last else informative[q]
+            while i >= 0 and block_of_place[i] == block and before[i] > site:
+                _move_backwards(position, arrive, a, b, total, num_states, before[i], j)
+                j = before[i]
+                _combine(F, f, a, b, i, first_posterior, posterior, times)
+                i -= 1
+            if not is_last:
+                _move_backwards(position, arrive, a, b, total, num_states, site + 1, j)
+                j = site + 1
+                _get_emission(words, first_site, site, h, own, mu, e)
+                _emit(f, a, b, e, total)
+        _move_backwards(position, arrive, a, b, total, num_states, start, j)
+        j = start
+        _apply(f, a, b, f)
+        a[:] = 1
+        b[:] = 0
+
+
 _copy = jit.numba_njit(_copy)
 
 
@@ -653,7 +763,7 @@ def _copy_all(
     grid,
     order,
     rank,
-    stay,
+    position,
     num_neighbours,
     prior,
     mu,
@@ -700,10 +810,11 @@ def _copy_all(
         matches[:num] = neighbours.reshape((num, 3))
         for c in own:
             start = first_carrier[site[c]]
+            w, bit = _find_word(first_site, before[c])
             for z in linked[offset[c] + (h % 2) * width[c] :][: width[c]]:
                 if z >= 0:
                     k = 2 * individual[start + z // 2] + z % 2
-                    left, right = _find_match(words, first_site, h, k, before[c])
+                    left, right = _find_match(words, first_site, h, k, w, bit)
                     matches[num, 0] = k
                     matches[num, 1] = left
                     matches[num, 2] = right
@@ -717,10 +828,12 @@ def _copy_all(
             place[q] = place[q - 1] + (before[own[q]] != before[own[q - 1]])
         num_places = place[-1] + 1
         places = np.zeros(num_places, dtype=np.int64)
+        block_of_place = np.zeros(num_places, dtype=np.int64)
         first_posterior = np.zeros(num_places + 1, dtype=np.int64)
         for q in range(len(own)):
             places[place[q]] = before[own[q]]
             B = block[own[q]]
+            block_of_place[place[q]] = B
             first_posterior[place[q] + 1] = first_state[B + 1] - first_state[B]
         first_posterior = np.cumsum(first_posterior)
         posterior = np.zeros(first_posterior[-1], dtype=np.float32)
@@ -729,13 +842,14 @@ def _copy_all(
             words,
             first_site,
             first_word,
-            stay,
+            position,
             h,
             states,
             first_state,
             prior,
             mu,
             places,
+            block_of_place,
             posterior,
             first_posterior,
             own_times,
@@ -956,8 +1070,6 @@ def _phase_round(S, position, rare, rare_position, settings):
     mu, prob_error, num_neighbours, grid_spacing = settings
     num_variants, num_individuals = rare.shape
     S = np.ascontiguousarray(S)
-    distance = np.diff(position, prepend=position[0])
-    stay = np.exp(-2 * distance[:, np.newaxis] * TIMES)
     grid = np.arange(position[0] + grid_spacing / 2, position[-1], grid_spacing)
     grid = np.unique(np.searchsorted(position, grid))
     grid = grid[grid > 0]
@@ -989,7 +1101,7 @@ def _phase_round(S, position, rare, rare_position, settings):
             grid,
             order,
             rank,
-            stay,
+            position,
             num_neighbours,
             prior,
             mu,
@@ -1077,7 +1189,7 @@ def phase_carriers(
     prob_mutation=3e-4,
     prob_error=1e-5,
     min_copies=(6, 3, 1),
-    num_neighbours=10,
+    num_neighbours=20,
     grid_spacing=0.05,
 ):
     """
