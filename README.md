@@ -25,6 +25,7 @@ Note that there are two special values `NONCOPY` and `MISSING`. `NONCOPY` (or `-
   * Forward-backward algorithm
   * Viterbi algorithm
   * Joint phasing and imputation of unphased genotypes (`phase_impute`, and `phase_impute_ts` on a tree sequence)
+  * Joint phasing and imputation from sequencing reads (`phase_impute_reads`)
   * Viterbi algorithm using the PBWT
 
 ### Viterbi algorithm using the PBWT
@@ -63,3 +64,23 @@ result = lshmm.phase_impute_ts(ts, query, prob_recombination, prob_mutation)
 ```
 
 Both phase rare variants relative to a scaffold of other heterozygotes, so that an uncertain phase at one site doesn't affect the rest. By default, only variants that are absent from the reference are left out of the scaffold. Use `scaffold` to choose the sites, for example the common ones. `same_phase` gives the probability of each phase, and is a half where the reference has no information.
+
+### Phasing and imputation from sequencing reads
+`phase_impute_reads` takes reads instead of genotypes, under the same diploid model. Each fragment (a read, or the reads of a pair) is given by the sites it covers and the likelihood of what was read under each allele. A fragment comes from one of the two haplotypes, so one that covers two heterozygous sites holds their phase. This phases variants that the reference lacks, which copying alone cannot do.
+
+```python
+e = 0.005  # Probability of a wrong base.
+fragments = [
+    ([10, 11], [[e, 1 - e], [1 - e, e]]),  # Allele 1 at site 10, and allele 0 at site 11.
+    ([11, 14, 15], [[e, 1 - e], [e, 1 - e], [1 - e, e]]),
+]
+result = lshmm.phase_impute_reads(
+    reference_panel, fragments, prob_recombination, prob_mutation, pairs=[(10, 14)]
+)
+result.genotype_probabilities
+result.trans_probability(10, 14)  # Allele 1 is on different haplotypes at the two sites.
+```
+
+For exomes, pass phased array genotypes of the same individual as `scaffold`, of size (2, m) with `MISSING` at the other sites. `haplotype_probabilities` then gives the phase of every site relative to the scaffold.
+
+It is approximate. Fragments keep track of their haplotype only where they cover two or more sites that may be heterozygous, and unlikely assignments of fragments to haplotypes are dropped. See the docstring for the arguments which control this, and for the settings that give the exact answer. The mutation probability is used as given at every site. Only biallelic sites are supported, and `NONCOPY` is not.
