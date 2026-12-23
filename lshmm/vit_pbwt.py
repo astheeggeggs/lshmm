@@ -210,21 +210,24 @@ def get_unnested_pair_states(start, end, group_1, group_2, score):
     Return the indices of the states left after removing those contained in another state
     having the same or a lower score, where the pairs of groups are unordered.
     """
+    num_groups = len(start)
+    # The groups containing each group.
+    containers = [
+        np.flatnonzero((start <= start[g]) & (end[g] <= end)) for g in range(num_groups)
+    ]
     kept = np.zeros(len(score), dtype=np.int64)
     num_kept = 0
+    is_pair_kept = np.zeros((num_groups, num_groups), dtype=np.bool_)
     for k in np.argsort(score, kind="mergesort"):
-        s1, e1 = start[group_1[k]], end[group_1[k]]
-        s2, e2 = start[group_2[k]], end[group_2[k]]
         is_nested = False
-        for l in kept[:num_kept]:
-            t1, f1 = start[group_1[l]], end[group_1[l]]
-            t2, f2 = start[group_2[l]], end[group_2[l]]
-            if (t1 <= s1 and e1 <= f1 and t2 <= s2 and e2 <= f2) or (
-                t1 <= s2 and e2 <= f1 and t2 <= s1 and e1 <= f2
-            ):
-                is_nested = True
+        for g in containers[group_1[k]]:
+            for h in containers[group_2[k]]:
+                is_nested |= is_pair_kept[g, h]
+            if is_nested:
                 break
         if not is_nested:
+            is_pair_kept[group_1[k], group_2[k]] = True
+            is_pair_kept[group_2[k], group_1[k]] = True
             kept[num_kept] = k
             num_kept += 1
     return kept[:num_kept]
