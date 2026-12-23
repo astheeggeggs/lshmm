@@ -50,7 +50,7 @@ def run_lshmm(H, query, mu, rho):
     index = ls.PBWT(H)
     m = len(query)
     paths, score, _ = vp.viterbi_dip(
-        index.ranks, index.order, query, np.full(m, float(mu)), np.full(m, float(rho))
+        index.runs, query, np.full(m, float(mu)), np.full(m, float(rho))
     )
     return paths, score
 

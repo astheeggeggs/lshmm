@@ -93,12 +93,11 @@ def get_unnested_states(start, end, score):
 
 
 @jit.numba_njit
-def viterbi_hap(ranks, order, query, mu, rho):
+def viterbi_hap(runs, query, mu, rho):
     """
     Find a path with the lowest score for a haploid query.
 
-    :param numpy.ndarray ranks: See `pbwt.PBWT`.
-    :param numpy.ndarray order: See `pbwt.PBWT`.
+    :param pbwt.Runs runs: Index of the reference panel.
     :param numpy.ndarray query: Index of the query allele at each site in `PBWT.alleles`,
         or MISSING, or NOT_IN_PANEL.
     :param numpy.ndarray mu: Mismatch penalty at each site.
@@ -106,9 +105,9 @@ def viterbi_hap(ranks, order, query, mu, rho):
     :return: Path, score, and the highest number of states at any site.
     :rtype: tuple
     """
-    m = ranks.shape[0]
-    n = ranks.shape[2] - 1
-    num_alleles = ranks.shape[1] + 1
+    m = len(runs.first_run) - 1
+    n = runs.order.shape[1]
+    num_alleles = runs.extended.shape[1]
 
     start = np.zeros(1, dtype=np.int64)
     end = np.full(1, n, dtype=np.int64)
@@ -117,7 +116,8 @@ def viterbi_hap(ranks, order, query, mu, rho):
     max_num_states = 1
 
     # Each recombination has its site (it occurs between this and the next site),
-    # the haplotype copied from the next site, and the recombination after it.
+    # the position in the PBWT ordering of the haplotype copied from the next site, and
+    # the recombination after it. Haplotypes are looked up only if they are in the path.
     recombs = [(0, 0, 0) for _ in range(0)]
 
     for i in range(m - 1, -1, -1):
@@ -137,9 +137,11 @@ def viterbi_hap(ranks, order, query, mu, rho):
         parent = np.zeros(max_size, dtype=np.int64)
         size = 0
         for k in range(len(start)):
+            start_run = pbwt.find_run(runs, i, start[k])
+            end_run = pbwt.find_run(runs, i, end[k])
             for a in range(num_alleles):
-                s = pbwt.extend(ranks, i, a, start[k])
-                e = pbwt.extend(ranks, i, a, end[k])
+                s = pbwt.extend(runs, start_run, a, start[k])
+                e = pbwt.extend(runs, end_run, a, end[k])
                 if s == e:
                     continue
                 is_match = a == query[i] or query[i] == core.MISSING
@@ -170,7 +172,7 @@ def viterbi_hap(ranks, order, query, mu, rho):
                 new_last_recomb[l] = last_recomb[parent[k]]
                 continue
             if recomb == -1:
-                recombs.append((i, int(order[i + 1, start[best]]), last_recomb[best]))
+                recombs.append((i, start[best], last_recomb[best]))
                 recomb = len(recombs) - 1
             new_last_recomb[l] = recomb
 
@@ -182,11 +184,11 @@ def viterbi_hap(ranks, order, query, mu, rho):
 
     best = np.argmin(score)
     path = np.zeros(m, dtype=np.int64)
-    path[:] = order[0, start[best]]
+    path[:] = pbwt.get_haplotype(runs, 0, start[best])
     k = last_recomb[best]
     while k >= 0:
-        site, hap, k = recombs[k]
-        path[site + 1 :] = hap
+        site, pos, k = recombs[k]
+        path[site + 1 :] = pbwt.get_haplotype(runs, site + 1, pos)
 
     return path, score[best], max_num_states
 
@@ -234,20 +236,19 @@ def get_unnested_pair_states(start, end, group_1, group_2, score):
 
 
 @jit.numba_njit
-def viterbi_dip(ranks, order, query, mu, rho):
+def viterbi_dip(runs, query, mu, rho):
     """
     Find a pair of paths with the lowest score for a diploid query.
 
-    :param numpy.ndarray ranks: See `pbwt.PBWT`. The alleles must be 0 and 1.
-    :param numpy.ndarray order: See `pbwt.PBWT`.
+    :param pbwt.Runs runs: Index of the reference panel. The alleles must be 0 and 1.
     :param numpy.ndarray query: Allele dosage at each site, or MISSING.
     :param numpy.ndarray mu: Mismatch penalty at each site.
     :param numpy.ndarray rho: Recombination penalty between each site and the one before.
     :return: Pair of paths, score, and the highest number of states at any site.
     :rtype: tuple
     """
-    m = ranks.shape[0]
-    n = ranks.shape[2] - 1
+    m = len(runs.first_run) - 1
+    n = runs.order.shape[1]
 
     # Distinct groups of haplotypes.
     start = np.zeros(1, dtype=np.int64)
@@ -260,8 +261,9 @@ def viterbi_dip(ranks, order, query, mu, rho):
     max_num_states = 1
 
     # Each recombination has its site (it occurs between this and the next site),
-    # the haplotypes copied from the next site by the first and second path
-    # (or -1 if that path does not recombine), and the recombination after it.
+    # the positions in the PBWT ordering of the haplotypes copied from the next site by
+    # the first and second path (or -1 if that path does not recombine), and the
+    # recombination after it. Haplotypes are looked up only if they are in the paths.
     recombs = [(0, 0, 0, 0) for _ in range(0)]
 
     for i in range(m - 1, -1, -1):
@@ -299,9 +301,11 @@ def viterbi_dip(ranks, order, query, mu, rho):
         # start * (n + 1) + end, or -1 if there are no haplotypes.
         ext = np.full((len(start), 2), -1, dtype=np.int64)
         for g in range(len(start)):
+            start_run = pbwt.find_run(runs, i, start[g])
+            end_run = pbwt.find_run(runs, i, end[g])
             for a in range(2):
-                s = pbwt.extend(ranks, i, a, start[g])
-                e = pbwt.extend(ranks, i, a, end[g])
+                s = pbwt.extend(runs, start_run, a, start[g])
+                e = pbwt.extend(runs, end_run, a, end[g])
                 if s < e:
                     ext[g, a] = s * (n + 1) + e
 
@@ -368,12 +372,12 @@ def viterbi_dip(ranks, order, query, mu, rho):
             q = source[p]
             new_last_recomb[l] = last_recomb[q]
             if p >= num_states:
-                hap_1, hap_2 = -1, -1
+                pos_1, pos_2 = -1, -1
                 if group_1[p] == num_groups:
-                    hap_1 = int(order[i + 1, start[group_1[q]]])
+                    pos_1 = start[group_1[q]]
                 if group_2[p] == num_groups:
-                    hap_2 = int(order[i + 1, start[group_2[q]]])
-                recombs.append((i, hap_1, hap_2, last_recomb[q]))
+                    pos_2 = start[group_2[q]]
+                recombs.append((i, pos_1, pos_2, last_recomb[q]))
                 new_last_recomb[l] = len(recombs) - 1
 
         # Drop the groups that are no longer in any state.
@@ -388,14 +392,14 @@ def viterbi_dip(ranks, order, query, mu, rho):
 
     best = np.argmin(score)
     path = np.zeros((2, m), dtype=np.int64)
-    path[0, :] = order[0, start[group_1[best]]]
-    path[1, :] = order[0, start[group_2[best]]]
+    path[0, :] = pbwt.get_haplotype(runs, 0, start[group_1[best]])
+    path[1, :] = pbwt.get_haplotype(runs, 0, start[group_2[best]])
     k = last_recomb[best]
     while k >= 0:
-        site, hap_1, hap_2, k = recombs[k]
-        if hap_1 >= 0:
-            path[0, site + 1 :] = hap_1
-        if hap_2 >= 0:
-            path[1, site + 1 :] = hap_2
+        site, pos_1, pos_2, k = recombs[k]
+        if pos_1 >= 0:
+            path[0, site + 1 :] = pbwt.get_haplotype(runs, site + 1, pos_1)
+        if pos_2 >= 0:
+            path[1, site + 1 :] = pbwt.get_haplotype(runs, site + 1, pos_2)
 
     return path, score[best], max_num_states

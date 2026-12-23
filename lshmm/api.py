@@ -454,13 +454,9 @@ def viterbi_pbwt(
         for a, allele in enumerate(index.alleles):
             query_index[query == allele] = a
         query_index[query == core.MISSING] = core.MISSING
-        best_path, score, _ = viterbi_hap(
-            index.ranks, index.order, query_index, mu, rho
-        )
+        best_path, score, _ = viterbi_hap(index.runs, query_index, mu, rho)
     else:
-        best_path, score, _ = viterbi_dip(
-            index.ranks, index.order, query.astype(np.int64), mu, rho
-        )
+        best_path, score, _ = viterbi_dip(index.runs, query.astype(np.int64), mu, rho)
 
     # The log-likelihood of a path having no recombinations or mismatches.
     log_lik = ploidy * (np.sum(np.log10(prob_stay)) - np.log10(n))
