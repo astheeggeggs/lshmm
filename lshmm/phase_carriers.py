@@ -11,7 +11,9 @@ from each other. This takes three steps.
    common ancestor with it, in classes. Copying stops at rate 2T per unit of genetic
    distance, so long matches mean recent ancestors. The distribution of T is estimated
    from the data by expectation maximisation. For speed, each haplotype only copies from
-   those with the longest matches to it, and from the other carriers of its rare variants.
+   those with the longest matches to it, and from the other carriers of its rare variants,
+   and only in the blocks of the scaffold where they match. The longest matches are found
+   by comparing it to those next to it in the order of a PBWT, from both sides.
 
    Always including the other carriers follows SHAPEIT5 (Hofmeister et al. 2023,
    https://doi.org/10.1038/s41588-023-01415-w), which phases each carrier separately. This
@@ -22,7 +24,8 @@ from each other. This takes three steps.
        2 * prob_error * a(h) + c(h) * (1 - c(o)),
    where c is the probability of copying a haplotype that has the allele under the
    assignment, and a(h) is the expected T of h as a fraction of the sum of those of h and o.
-   The probability of each phase is found by summing over all assignments. The first term
+   The probability of each phase is found by summing over all assignments. With many
+   carriers, this is done in groups of those most likely to copy from each other. The first term
    is for a carrier that does not share the allele with the others, such as one with an error
    in the genotype. It has the allele on a haplotype with probability proportional to the
    length of its branch, because that is where a mutation could be. This is also what
@@ -40,8 +43,15 @@ from lshmm import core, jit
 
 # The classes of T, from 5 to about 4,900 generations.
 TIMES = 5 * 1.5 ** np.arange(18)
-# The number of assignments to add up is two to the power of the number of carriers.
-MAX_CARRIERS = 20
+# How far to look for long matches on either side in the order of the PBWT.
+SEARCH_DEPTH = 16
+# A haplotype copies from at most this many of those of the other carriers of a variant.
+MAX_LINKED = 40
+# With up to this many heterozygous carriers, all assignments are added up. Otherwise, only
+# those of groups of this size are, one for each carrier.
+MAX_EXACT = 12
+GROUP_SIZE = 8
+NUM_ITERATIONS_GROUPS = 5
 # The distribution of T is estimated from this many haplotypes, chosen at random.
 NUM_HAPLOTYPES_EM = 200
 NUM_ITERATIONS_EM = 3
@@ -132,113 +142,268 @@ _find_highest = jit.numba_njit(_find_highest)
 def _pack(S, grid):
     """
     Pack the alleles into words of 64 sites, starting a new word at every site in the grid.
-    Return the words, the first site of each, and the first word of each grid interval.
-    Interval i ends at the i-th site in the grid, and the last one at the end.
+    This splits the sites into blocks. Block i ends at the i-th site in the grid, and the last
+    one at the end.
+
+    Return the words, of size (haplotypes, words), the first site of each word and the
+    number of sites, and the first word of each block and the number of words.
     """
     m, n = S.shape
     ends = np.append(grid, m)
-    num_words = 0
     first_word = np.zeros(len(ends) + 1, dtype=np.int64)
+    first_site = []
     start = 0
     for i, end in enumerate(ends):
-        num_words += (end - start + WORD_SIZE - 1) // WORD_SIZE
-        first_word[i + 1] = num_words
-        start = end
-    words = np.zeros((num_words, n), dtype=np.uint64)
-    first_site = np.zeros(num_words, dtype=np.int32)
-    w = 0
-    start = 0
-    for end in ends:
         while start < end:
-            stop = min(start + WORD_SIZE, end)
-            first_site[w] = start
-            for j in range(start, stop):
-                bit = np.uint64(1) << np.uint64(j - start)
-                for k in range(n):
-                    if S[j, k] == 1:
-                        words[w, k] |= bit
-            start = stop
-            w += 1
-    return words, first_site, first_word
+            first_site.append(start)
+            start = min(start + WORD_SIZE, end)
+        first_word[i + 1] = len(first_site)
+    first_site.append(m)
+    num_words = len(first_site) - 1
+    words = np.zeros((n, num_words), dtype=np.uint64)
+    for w in range(num_words):
+        for j in range(first_site[w], first_site[w + 1]):
+            bit = np.uint64(j - first_site[w])
+            for k in range(n):
+                words[k, w] |= np.uint64(S[j, k]) << bit
+    return words, np.array(first_site), first_word
 
 
 _pack = jit.numba_njit(_pack)
 
 
-def _find_neighbours(words, first_site, first_word, m, h, num_neighbours, is_chosen):
+def _sort_haplotypes(S, grid):
     """
-    Mark the haplotypes with the longest matches to haplotype h around each site in the
-    grid, in number of sites. A match can have one mismatch on each side of the grid site.
+    Return the haplotypes in the order of a PBWT at each site in the grid, and the rank of
+    each in that order, both of size (2, grid sites, haplotypes). The first is sorted by the
+    alleles before the site, and the second by those from the site on. The closest site
+    counts the most, so haplotypes with long matches are next to each other.
     """
-    n = words.shape[1]
-    num_grid = len(first_word) - 2
-    own = h // 2
-    # The last and the second last mismatch on the left, and then the same on the right.
-    m1 = np.full(n, -1, dtype=np.int32)
-    m2 = np.full(n, -1, dtype=np.int32)
-    left = np.zeros((num_grid, n), dtype=np.int32)
-    for i in range(num_grid):
-        for w in range(first_word[i], first_word[i + 1]):
-            a = words[w, h]
-            start = first_site[w]
-            for k in range(n):
-                x = words[w, k] ^ a
-                if x != 0:
-                    j = _find_highest(x)
-                    y = x ^ (np.uint64(1) << np.uint64(j))
-                    m2[k] = start + _find_highest(y) if y != 0 else m1[k]
-                    m1[k] = start + j
-        left[i] = m2
-    m1[:] = m
-    m2[:] = m
-    longest = np.zeros(num_neighbours, dtype=np.int64)
-    neighbours = np.zeros(num_neighbours, dtype=np.int64)
-    for i in range(num_grid - 1, -1, -1):
-        for w in range(first_word[i + 2] - 1, first_word[i + 1] - 1, -1):
-            a = words[w, h]
-            start = first_site[w]
-            for k in range(n):
-                x = words[w, k] ^ a
-                if x != 0:
-                    j = _find_lowest(x)
-                    y = x ^ (np.uint64(1) << np.uint64(j))
-                    m2[k] = start + _find_lowest(y) if y != 0 else m1[k]
-                    m1[k] = start + j
+    m, n = S.shape
+    order = np.zeros((2, len(grid), n), dtype=np.int32)
+    rank = np.zeros((2, len(grid), n), dtype=np.int32)
+    for d in numba.prange(2):
+        a = np.arange(n).astype(np.int32)
+        b = np.zeros(n, dtype=np.int32)
+        for i in range(len(grid)):
+            if d == 0:
+                q = i
+                sites = np.arange(grid[i - 1] if i > 0 else 0, grid[i])
+            else:
+                q = len(grid) - 1 - i
+                sites = np.arange(grid[q + 1] if i > 0 else m, grid[q], -1) - 1
+            for j in sites:
+                num = np.zeros(2, dtype=np.int64)
+                num[1] = n - np.sum(S[j])
+                for k in a:
+                    b[num[S[j, k]]] = k
+                    num[S[j, k]] += 1
+                a, b = b, a
+            order[d, q] = a
+            for r in range(n):
+                rank[d, q, a[r]] = r
+    return order, rank
+
+
+_sort_haplotypes = jit.numba_njit(_sort_haplotypes, parallel=True)
+
+
+def _find_match(words, first_site, h, k, site):
+    """
+    Return where the match between haplotypes h and k around a site ends on each side, with one
+    mismatch allowed on each: the second site to differ before the site given, or -1, and
+    the second from that site on, or the number of sites.
+    """
+    num_words = words.shape[1]
+    w = np.searchsorted(first_site, site, side="right") - 1
+    bit = np.uint64(site - first_site[w])
+    x = y = np.uint64(0)
+    if w < num_words:
+        z = words[h, w] ^ words[k, w]
+        y = (z >> bit) << bit
+        x = z ^ y
+    left, right = -1, first_site[num_words]
+    num = 0
+    v = w
+    while True:
+        if x == 0:
+            v -= 1
+            if v < 0:
+                break
+            x = words[h, v] ^ words[k, v]
+        else:
+            j = _find_highest(x)
+            num += 1
+            if num == 2:
+                left = first_site[v] + j
+                break
+            x ^= np.uint64(1) << np.uint64(j)
+    num = 0
+    while True:
+        if y == 0:
+            w += 1
+            if w >= num_words:
+                break
+            y = words[h, w] ^ words[k, w]
+        else:
+            j = _find_lowest(y)
+            num += 1
+            if num == 2:
+                right = first_site[w] + j
+                break
+            y ^= np.uint64(1) << np.uint64(j)
+    return left, right
+
+
+_find_match = jit.numba_njit(_find_match)
+
+
+def _keep_longest(matches, num, k, left, right):
+    """
+    Add a match to the rows of matches if it is one of the longest. These have the
+    haplotype, and where the match ends on each side, with the longest first. num is the
+    number of rows used so far, and the new number is returned.
+    """
+    length = right - left
+    if num == len(matches):
+        if length <= matches[num - 1, 2] - matches[num - 1, 1]:
+            return num
+        j = num - 1
+    else:
+        j = num
+        num += 1
+    while j > 0 and matches[j - 1, 2] - matches[j - 1, 1] < length:
+        matches[j] = matches[j - 1]
+        j -= 1
+    matches[j, 0] = k
+    matches[j, 1] = left
+    matches[j, 2] = right
+    return num
+
+
+_keep_longest = jit.numba_njit(_keep_longest)
+
+
+def _find_neighbours(words, first_site, grid, order, rank, h, num_neighbours):
+    """
+    Return the haplotypes with the longest matches to h around each site in the grid, of those
+    from other individuals, as in _find_match. The result is of size (grid sites,
+    num_neighbours, 3), as in _keep_longest, with a haplotype of -1 in the rows not used.
+
+    The candidates are the closest in the order of the PBWT at this site in the grid and those
+    next to it, and those chosen at the one before.
+    """
+    n = len(words)
+    result = np.full((len(grid), num_neighbours, 3), -1, dtype=np.int64)
+    last_seen = np.full(n, -1, dtype=np.int32)
+    for i in range(len(grid)):
         num = 0
-        for k in range(n):
-            length = m2[k] - left[i, k]
-            if k // 2 == own or (
-                num == num_neighbours and length <= longest[num_neighbours - 1]
-            ):
-                continue
-            j = num if num < num_neighbours else num - 1
-            while j > 0 and longest[j - 1] < length:
-                longest[j] = longest[j - 1]
-                neighbours[j] = neighbours[j - 1]
-                j -= 1
-            longest[j] = length
-            neighbours[j] = k
-            num = min(num + 1, num_neighbours)
-        for j in range(num):
-            is_chosen[neighbours[j]] = True
+        for q in range(max(0, i - 1), min(len(grid), i + 2)):
+            for d in range(2):
+                r = rank[d, q, h]
+                for s in range(max(0, r - SEARCH_DEPTH), min(n, r + SEARCH_DEPTH + 1)):
+                    k = order[d, q, s]
+                    if k // 2 != h // 2 and last_seen[k] != i:
+                        last_seen[k] = i
+                        left, right = _find_match(words, first_site, h, k, grid[i])
+                        num = _keep_longest(result[i], num, k, left, right)
+        if i > 0:
+            for k in result[i - 1, :, 0]:
+                if k >= 0 and last_seen[k] != i:
+                    last_seen[k] = i
+                    left, right = _find_match(words, first_site, h, k, grid[i])
+                    num = _keep_longest(result[i], num, k, left, right)
+    return result
 
 
 _find_neighbours = jit.numba_njit(_find_neighbours)
 
 
-def _is_informative(S, h, states):
-    """Return whether any of the states differs from haplotype h at each site."""
-    result = np.zeros(len(S), dtype=np.bool_)
-    for j in range(len(S)):
-        a = S[j, h]
-        for k in states:
-            if S[j, k] != a:
-                result[j] = True
-                break
-    return result
+def _link_carriers(rank, block, first_carrier, individual, offset, width, linked):
+    """
+    Choose which haplotypes of the other carriers each haplotype of a carrier can copy from.
+
+    Haplotype x of carrier c of a site has width[c] places in linked, which start from
+    offset[c] + x * width[c]. These are filled with 2d + y for haplotype y of the d-th
+    carrier of the site, or -1 if there are no more. If there are too many for all to
+    fit, choose the closest in the orders of the PBWT, among the carriers.
+    """
+    num_grid = rank.shape[1]
+    for s in numba.prange(len(first_carrier) - 1):
+        start, end = first_carrier[s], first_carrier[s + 1]
+        num = end - start
+        if num < 2:
+            continue
+        size = width[start]
+        rows = linked[offset[start] : offset[start] + 2 * num * size]
+        rows = rows.reshape((2 * num, size))
+        if size == 2 * (num - 1):
+            for z in range(2 * num):
+                for i in range(size):
+                    rows[z, i] = i if i < 2 * (z // 2) else i + 2
+            continue
+        rows[:] = -1
+        used = np.zeros(2 * num, dtype=np.int64)
+        ranks = np.zeros(2 * num, dtype=np.int32)
+        for d in range(2):
+            # The orders by the alleles on each side that include all of the block.
+            q = min(block[s], num_grid - 1) if d == 0 else max(block[s] - 1, 0)
+            for z in range(2 * num):
+                ranks[z] = rank[d, q, 2 * individual[start + z // 2] + z % 2]
+            order = np.argsort(ranks)
+            for i in range(2 * num):
+                z = order[i]
+                for step in (-1, 1):
+                    j = i + step
+                    left = size // 4
+                    while left > 0 and 0 <= j < 2 * num:
+                        y = order[j]
+                        j += step
+                        if y // 2 == z // 2:
+                            continue
+                        left -= 1
+                        if not np.any(rows[z, : used[z]] == y):
+                            rows[z, used[z]] = y
+                            used[z] += 1
 
 
-_is_informative = jit.numba_njit(_is_informative)
+_link_carriers = jit.numba_njit(_link_carriers, parallel=True)
+
+
+def _list_states(matches, first_site, first_word):
+    """
+    List the haplotypes to copy from in each block, in order, given matches as in
+    _keep_longest. These are used in every block that they overlap with.
+
+    Return the lists one after the other, and where each starts.
+    """
+    num_blocks = len(first_word) - 1
+    start = first_site[first_word]
+    first = np.searchsorted(start[1:], np.maximum(matches[:, 1], 0), side="right")
+    last = np.searchsorted(start[1:], matches[:, 2], side="right")
+    last = np.minimum(last, num_blocks - 1)
+    order = np.argsort(matches[:, 0] * num_blocks + first)
+    first_state = np.zeros(num_blocks + 1, dtype=np.int64)
+    states = np.zeros(0, dtype=np.int64)
+    for is_counting in (True, False):
+        num = np.zeros(num_blocks, dtype=np.int64)
+        k = -1
+        for i in order:
+            if matches[i, 0] != k:
+                k = matches[i, 0]
+                done = -1
+            for b in range(max(first[i], done + 1), last[i] + 1):
+                if not is_counting:
+                    states[first_state[b] + num[b]] = k
+                num[b] += 1
+            done = max(done, last[i])
+        if is_counting:
+            first_state[1:] = np.cumsum(num)
+            states = np.zeros(first_state[-1], dtype=np.int64)
+    return states, first_state
+
+
+_list_states = jit.numba_njit(_list_states)
 
 
 def _apply(f, a, b, out):
@@ -271,112 +436,224 @@ def _emit(f, e, total):
 _emit = jit.numba_njit(_emit, fastmath=True)
 
 
-def _copy(S, stay, h, states, prior, mu, before, posterior, times):
+def _change_states(f, states, new_states, arrive, is_forwards):
     """
-    Run the forwards and backwards algorithms for haplotype h, copying from those in states.
+    Return the forwards or backwards variable for the states in the next block. Those that
+    copy from a haplotype that is not in the next block have to recombine.
+    """
+    num_times = len(f)
+    index = np.full(len(new_states), -1, dtype=np.int64)
+    is_kept = np.zeros(len(states), dtype=np.bool_)
+    i = 0
+    for j in range(len(new_states)):
+        while i < len(states) and states[i] < new_states[j]:
+            i += 1
+        if i < len(states) and states[i] == new_states[j]:
+            index[j] = i
+            is_kept[i] = True
+    # This is worked out in double precision, as it can be much smaller than the rest.
+    moved = 0.0
+    for t in range(num_times):
+        for i in range(len(states)):
+            if is_forwards:
+                if not is_kept[i]:
+                    moved += np.float64(f[t, i])
+            else:
+                moved += arrive[t] * np.float64(f[t, i])
+    result = np.zeros((num_times, len(new_states)), dtype=np.float32)
+    total = np.zeros(num_times)
+    for t in range(num_times):
+        for j in range(len(new_states)):
+            v = np.float64(f[t, index[j]]) if index[j] >= 0 else 0.0
+            if is_forwards:
+                v += moved * arrive[t]
+            elif index[j] < 0:
+                v = moved
+            result[t, j] = v
+            total[t] += v
+    return result, total
+
+
+_change_states = jit.numba_njit(_change_states)
+
+
+def _copy(
+    words,
+    first_site,
+    first_word,
+    stay,
+    h,
+    states,
+    first_state,
+    prior,
+    mu,
+    before,
+    posterior,
+    first_posterior,
+    times,
+):
+    """
+    Run the forwards and backwards algorithms for haplotype h. In each block it copies from
+    a list of haplotypes, as in _list_states.
 
     stay[j, t] is the probability of no recombination in the interval before site j, with T
     in class t.
 
     For each of a list of places along the scaffold, fill in the posterior probabilities of
     the haplotypes copied and of the classes of T. Place i is just before the scaffold
-    site before[i]. These must be in increasing order.
+    site before[i]. These must be in increasing order. The haplotypes are those of the block
+    with this site, and their probabilities start from first_posterior[i] in posterior.
 
-    At most sites none of the states differs from h, because most variants are rare. The
+    At most sites none of the haplotypes differs from h, because most variants are rare. The
     emission is then the same for all states, and the update is of the form x -> a * x + b,
     where a and b depend only on the class of T. These are combined, and only
-    applied to all states at the next site where some differ, or the next place.
+    applied to all states at the next site where some differ, the next place, or the end
+    of the block.
     """
-    m, n = S.shape
-    num_states, num_times = len(states), len(TIMES)
+    n = len(words)
+    m = len(stay)
+    num_blocks = len(first_word) - 1
+    num_times = len(TIMES)
     num_places = len(before)
     # A new state after a recombination, of which there are more with older ancestors.
     arrive = prior * TIMES
     arrive = arrive / np.sum(arrive) / (n - 2)
-    is_informative = _is_informative(S, h, states)
     match = np.float32(1 - mu)
     mismatch = np.float32(mu)
-    e = np.zeros(num_states, dtype=np.float32)
     a = np.ones(num_times)
     b = np.zeros(num_times)
     # The sum over the haplotypes for each class of T.
     total = prior.copy()
+    longest = np.max(np.diff(first_state))
+    e = np.zeros(longest, dtype=np.float32)
+    x = np.zeros(longest, dtype=np.uint64)
+    F = np.zeros(num_times * first_posterior[-1], dtype=np.float32)
 
+    num_states = first_state[1]
     f = np.zeros((num_times, num_states), dtype=np.float32)
     for t in range(num_times):
         f[t] = prior[t] / num_states
-    F = np.zeros((num_places, num_times, num_states), dtype=np.float32)
     i = 0
-    for j in range(m + 1):
-        while i < num_places and before[i] == j:
-            _apply(f, a, b, F[i])
-            i += 1
-        if j == m or i == num_places:
-            break
-        moved = 0.0
-        for t in range(num_times):
-            moved += total[t] * (1 - stay[j, t])
-        for t in range(num_times):
-            y = moved * arrive[t]
-            a[t] *= stay[j, t]
-            b[t] = b[t] * stay[j, t] + y
-            total[t] = total[t] * stay[j, t] + num_states * y
-        if is_informative[j]:
+    for block in range(num_blocks):
+        own = states[first_state[block] : first_state[block + 1]]
+        num_states = len(own)
+        if block > 0:
+            old = states[first_state[block - 1] : first_state[block]]
+            f, total = _change_states(f, old, own, arrive, True)
+        for w in range(first_word[block], first_word[block + 1]):
+            differs = np.uint64(0)
             for k in range(num_states):
-                e[k] = match if S[j, states[k]] == S[j, h] else mismatch
-            _apply(f, a, b, f)
-            _emit(f, e, total)
-            a[:] = 1
-            b[:] = 0
+                x[k] = words[own[k], w] ^ words[h, w]
+                differs |= x[k]
+            for j in range(first_site[w], first_site[w + 1]):
+                while i < num_places and before[i] == j:
+                    out = F[num_times * first_posterior[i] :][: num_times * num_states]
+                    _apply(f, a, b, out.reshape((num_times, num_states)))
+                    i += 1
+                moved = 0.0
+                for t in range(num_times):
+                    moved += total[t] * (1 - stay[j, t])
+                for t in range(num_times):
+                    y = moved * arrive[t]
+                    a[t] *= stay[j, t]
+                    b[t] = b[t] * stay[j, t] + y
+                    total[t] = total[t] * stay[j, t] + num_states * y
+                bit = np.uint64(j - first_site[w])
+                if (differs >> bit) & np.uint64(1):
+                    for k in range(num_states):
+                        e[k] = mismatch if (x[k] >> bit) & np.uint64(1) else match
+                    _apply(f, a, b, f)
+                    _emit(f, e, total)
+                    a[:] = 1
+                    b[:] = 0
+        if block == num_blocks - 1:
+            while i < num_places:  # Those after the last site.
+                out = F[num_times * first_posterior[i] :][: num_times * num_states]
+                _apply(f, a, b, out.reshape((num_times, num_states)))
+                i += 1
+        _apply(f, a, b, f)
+        a[:] = 1
+        b[:] = 0
 
     # From here, f is the backwards variable.
     f[:] = 1
-    a[:] = 1
-    b[:] = 0
     total[:] = num_states
-    x = np.zeros((num_times, num_states), dtype=np.float32)
     i = num_places - 1
-    for j in range(m, -1, -1):
-        while i >= 0 and before[i] == j:
-            _apply(f, a, b, x)
-            total_all = 0.0
-            for t in range(num_times):
-                total_time = 0.0
-                for k in range(num_states):
-                    v = np.float64(F[i, t, k]) * x[t, k]
-                    total_time += v
-                    posterior[i, k] += v
-                times[i, t] = total_time
-                total_all += total_time
-            posterior[i] /= total_all
-            times[i] /= total_all
+    for block in range(num_blocks - 1, -1, -1):
+        own = states[first_state[block] : first_state[block + 1]]
+        num_states = len(own)
+        if block < num_blocks - 1:
+            old = states[first_state[block + 1] : first_state[block + 2]]
+            f, total = _change_states(f, old, own, arrive, False)
+        g = np.zeros((num_times, num_states), dtype=np.float32)
+        while i >= 0 and before[i] == m:
+            _combine(F, f, a, b, g, i, first_posterior, posterior, times)
             i -= 1
-        if j == 0 or i < 0:
-            break
-        if is_informative[j - 1]:
+        for w in range(first_word[block + 1] - 1, first_word[block] - 1, -1):
+            differs = np.uint64(0)
             for k in range(num_states):
-                e[k] = match if S[j - 1, states[k]] == S[j - 1, h] else mismatch
-            _apply(f, a, b, f)
-            _emit(f, e, total)
-            a[:] = 1
-            b[:] = 0
-        moved = 0.0
-        for t in range(num_times):
-            moved += total[t] * arrive[t]
-        for t in range(num_times):
-            y = moved * (1 - stay[j - 1, t])
-            a[t] *= stay[j - 1, t]
-            b[t] = b[t] * stay[j - 1, t] + y
-            total[t] = total[t] * stay[j - 1, t] + num_states * y
+                x[k] = words[own[k], w] ^ words[h, w]
+                differs |= x[k]
+            for j in range(first_site[w + 1], first_site[w], -1):
+                bit = np.uint64(j - 1 - first_site[w])
+                if (differs >> bit) & np.uint64(1):
+                    for k in range(num_states):
+                        e[k] = mismatch if (x[k] >> bit) & np.uint64(1) else match
+                    _apply(f, a, b, f)
+                    _emit(f, e, total)
+                    a[:] = 1
+                    b[:] = 0
+                moved = 0.0
+                for t in range(num_times):
+                    moved += total[t] * arrive[t]
+                for t in range(num_times):
+                    y = moved * (1 - stay[j - 1, t])
+                    a[t] *= stay[j - 1, t]
+                    b[t] = b[t] * stay[j - 1, t] + y
+                    total[t] = total[t] * stay[j - 1, t] + num_states * y
+                while i >= 0 and before[i] == j - 1:
+                    _combine(F, f, a, b, g, i, first_posterior, posterior, times)
+                    i -= 1
+        _apply(f, a, b, f)
+        a[:] = 1
+        b[:] = 0
 
 
-_copy = jit.numba_njit(_copy, fastmath=True)
+def _combine(F, f, a, b, g, i, first_posterior, posterior, times):
+    """
+    Fill in the posterior probabilities at place i from the forwards variables, and the
+    backwards variable with an update still to apply. g is used as temporary space.
+    """
+    _apply(f, a, b, g)
+    num_times, num_states = f.shape
+    start = first_posterior[i]
+    out = posterior[start : start + num_states]
+    total = 0.0
+    for t in range(num_times):
+        row = F[num_times * start + t * num_states :][:num_states]
+        total_time = np.float32(0)
+        for k in range(num_states):
+            v = row[k] * g[t, k]
+            total_time += v
+            out[k] += v
+        times[i, t] = total_time
+        total += total_time
+    for k in range(num_states):
+        out[k] /= total
+    for t in range(num_times):
+        times[i, t] /= total
+
+
+_combine = jit.numba_njit(_combine, fastmath=True)
+_copy = jit.numba_njit(_copy)
 
 
 def _copy_all(
-    S,
-    stay,
     packed,
+    grid,
+    order,
+    rank,
+    stay,
     num_neighbours,
     prior,
     mu,
@@ -384,11 +661,15 @@ def _copy_all(
     hets,
     first_het,
     before,
+    block,
     site,
     individual,
     first_carrier,
     offset,
+    width,
+    linked,
     copied,
+    age,
     times,
 ):
     """
@@ -396,72 +677,123 @@ def _copy_all(
     first_carrier[s] to first_carrier[s + 1], in order. Those that are heterozygous are listed
     by individual in hets, starting from first_het.
 
-    For haplotype x (0 or 1) of carrier c of a site with num carriers, fill in
-    * copied[offset[c] + 2 * num * x + y], the probability of copying haplotype y of
-      all those of the carriers; and
-    * times[c, x], the distribution of T.
+    For haplotype x (0 or 1) of carrier c, fill in
+    * copied, with the probability of copying each of the haplotypes in linked; and
+    * age[c, x], the expected value of T.
+
+    For each of the haplotypes given, fill in times with the sum of the distributions of T.
     """
     words, first_site, first_word = packed
-    m, n = S.shape
     for i in numba.prange(len(haplotypes)):
         h = haplotypes[i]
         own = hets[first_het[h // 2] : first_het[h // 2 + 1]]
         if len(own) == 0:
             continue
-        is_chosen = np.zeros(n, dtype=np.bool_)
-        _find_neighbours(words, first_site, first_word, m, h, num_neighbours, is_chosen)
+        neighbours = _find_neighbours(
+            words, first_site, grid, order, rank, h, num_neighbours
+        )
+        num = neighbours.shape[0] * neighbours.shape[1]
+        num_linked = 0
         for c in own:
-            for d in range(first_carrier[site[c]], first_carrier[site[c] + 1]):
-                is_chosen[2 * individual[d]] = True
-                is_chosen[2 * individual[d] + 1] = True
-        is_chosen[2 * (h // 2)] = False
-        is_chosen[2 * (h // 2) + 1] = False
-        states = np.flatnonzero(is_chosen)
-        where = np.zeros(n, dtype=np.int64)
-        where[states] = np.arange(len(states))
-        posterior = np.zeros((len(own), len(states)))
-        own_times = np.zeros((len(own), len(TIMES)))
-        _copy(S, stay, h, states, prior, mu, before[own], posterior, own_times)
+            num_linked += width[c]
+        matches = np.zeros((num + num_linked, 3), dtype=np.int64)
+        matches[:num] = neighbours.reshape((num, 3))
+        for c in own:
+            start = first_carrier[site[c]]
+            for z in linked[offset[c] + (h % 2) * width[c] :][: width[c]]:
+                if z >= 0:
+                    k = 2 * individual[start + z // 2] + z % 2
+                    left, right = _find_match(words, first_site, h, k, before[c])
+                    matches[num, 0] = k
+                    matches[num, 1] = left
+                    matches[num, 2] = right
+                    num += 1
+        matches = matches[:num]
+        matches = matches[matches[:, 0] >= 0]
+        states, first_state = _list_states(matches, first_site, first_word)
+        # Many variants can be in the same place.
+        place = np.zeros(len(own), dtype=np.int64)
+        for q in range(1, len(own)):
+            place[q] = place[q - 1] + (before[own[q]] != before[own[q - 1]])
+        num_places = place[-1] + 1
+        places = np.zeros(num_places, dtype=np.int64)
+        first_posterior = np.zeros(num_places + 1, dtype=np.int64)
+        for q in range(len(own)):
+            places[place[q]] = before[own[q]]
+            B = block[own[q]]
+            first_posterior[place[q] + 1] = first_state[B + 1] - first_state[B]
+        first_posterior = np.cumsum(first_posterior)
+        posterior = np.zeros(first_posterior[-1], dtype=np.float32)
+        own_times = np.zeros((num_places, len(TIMES)))
+        _copy(
+            words,
+            first_site,
+            first_word,
+            stay,
+            h,
+            states,
+            first_state,
+            prior,
+            mu,
+            places,
+            posterior,
+            first_posterior,
+            own_times,
+        )
         for q in range(len(own)):
             c = own[q]
-            start, end = first_carrier[site[c]], first_carrier[site[c] + 1]
-            times[c, h % 2] = own_times[q]
-            for d in range(start, end):
-                if d == c:
-                    continue
-                for y in range(2):
-                    z = offset[c] + 2 * (end - start) * (h % 2) + 2 * (d - start) + y
-                    copied[z] = posterior[q, where[2 * individual[d] + y]]
+            times[i] += own_times[place[q]]
+            age[c, h % 2] = np.sum(own_times[place[q]] * TIMES)
+            B = block[c]
+            own_states = states[first_state[B] : first_state[B + 1]]
+            start = first_carrier[site[c]]
+            for e in range(width[c]):
+                e += offset[c] + (h % 2) * width[c]
+                z = linked[e]
+                if z >= 0:
+                    k = 2 * individual[start + z // 2] + z % 2
+                    j = np.searchsorted(own_states, k)
+                    copied[e] = posterior[first_posterior[place[q]] + j]
 
 
 _copy_all = jit.numba_njit(_copy_all, parallel=True)
 
 
-def _phase_site(copied, age, is_het, prob_error):
+def _add_assignments(members, linked, copied, age, prob_error, expected, index):
     """
-    Return the probability that the rare allele is on the first haplotype of each carrier.
-
-    copied is of size (num, 2, num, 2), and holds the probability that each haplotype of a
-    carrier copies each haplotype of the others. age is the expected T, of size (num, 2).
-    A homozygous carrier has the allele on both, and only matters to the others.
+    Return the probability that each of the members has the allele on their first haplotype,
+    by summing over their assignments. expected[d, y] is the probability that haplotype y
+    of carrier d has the allele, and is used for those who are not members. index is
+    temporary space, and must be -1 for all.
     """
-    num = len(is_het)
-    hets = np.flatnonzero(is_het)
-    c = len(hets)
-    result = np.full(num, 0.5)
-    if c == 0:
-        return result
+    c = len(members)
+    for i in range(c):
+        index[members[i]] = i
     # All start with the allele on the first haplotype. Go through the assignments in the
     # order of a Gray code, so that each differs from the one before in a single carrier.
     share = np.zeros((c, 2))
     unshared = np.zeros((c, 2))
+    # The change in the share of i, x when the allele moves from haplotype 0 to 1 of k.
+    change = np.zeros((c, c, 2))
     for i in range(c):
+        d = members[i]
         for x in range(2):
-            unshared[i, x] = 2 * prob_error * age[hets[i], x] / np.sum(age[hets[i]])
-            for d in range(num):
-                share[i, x] += copied[hets[i], x, d, 0]
-                if not is_het[d]:
-                    share[i, x] += copied[hets[i], x, d, 1]
+            unshared[i, x] = 2 * prob_error * age[d, x] / (age[d, 0] + age[d, 1])
+            for e in range(linked.shape[2]):
+                z = linked[d, x, e]
+                if z < 0:
+                    continue
+                v = np.float64(copied[d, x, e])
+                k = index[z // 2]
+                if k < 0:
+                    share[i, x] += v * expected[z // 2, z % 2]
+                elif z % 2 == 0:
+                    share[i, x] += v
+                    change[k, i, x] -= v
+                else:
+                    change[k, i, x] += v
+    for i in range(c):
+        index[members[i]] = -1
     side = np.zeros(c, dtype=np.int64)
     first = np.zeros(c)
     total = 0.0
@@ -479,28 +811,127 @@ def _phase_site(copied, age, is_het, prob_error):
         k = 0
         while (step >> k) & 1 == 0:
             k += 1
-        old = side[k]
-        side[k] = 1 - old
+        sign = 1 - 2 * side[k]
+        side[k] = 1 - side[k]
         for i in range(c):
             for x in range(2):
-                p = copied[hets[i], x, hets[k]]
-                share[i, x] += np.float64(p[1 - old]) - np.float64(p[old])
-    result[hets] = first / total
+                share[i, x] += sign * change[k, i, x]
+    return first / total
+
+
+_add_assignments = jit.numba_njit(_add_assignments)
+
+
+def _find_groups(linked, copied, is_het, size):
+    """
+    For each heterozygous carrier, return a list of itself, and the others that it is most
+    likely to copy from, or to be copied by. Lists end in -1 if there are fewer than size.
+    """
+    num = len(is_het)
+    # List the links in both directions, by carrier.
+    count = np.zeros(num + 1, dtype=np.int64)
+    for is_counting in (True, False):
+        if not is_counting:
+            first = np.cumsum(count)
+            other = np.zeros(first[-1], dtype=np.int64)
+            value = np.zeros(first[-1])
+            count[:] = 0
+        for d in range(num):
+            for x in range(2):
+                for e in range(linked.shape[2]):
+                    k = linked[d, x, e] // 2
+                    if k < 0 or not is_het[d] or not is_het[k]:
+                        continue
+                    if is_counting:
+                        count[d + 1] += 1
+                        count[k + 1] += 1
+                    else:
+                        other[first[d] + count[d]] = k
+                        value[first[d] + count[d]] = copied[d, x, e]
+                        count[d] += 1
+                        other[first[k] + count[k]] = d
+                        value[first[k] + count[k]] = copied[d, x, e]
+                        count[k] += 1
+    groups = np.full((num, size), -1, dtype=np.int64)
+    strength = np.zeros(num)
+    for d in range(num):
+        if not is_het[d]:
+            continue
+        groups[d, 0] = d
+        for e in range(first[d], first[d + 1]):
+            strength[other[e]] += value[e]
+        for i in range(1, size):
+            best = -1
+            for e in range(first[d], first[d + 1]):
+                k = other[e]
+                if strength[k] > 0 and (best < 0 or strength[k] > strength[best]):
+                    best = k
+            if best < 0:
+                break
+            groups[d, i] = best
+            strength[best] = 0
+        for e in range(first[d], first[d + 1]):
+            strength[other[e]] = 0
+    return groups
+
+
+_find_groups = jit.numba_njit(_find_groups)
+
+
+def _phase_site(linked, copied, age, is_het, prob_error):
+    """
+    Return the probability that the rare allele is on the first haplotype of each carrier.
+
+    copied[c, x, e] is the probability that haplotype x of carrier c copies the haplotype
+    linked[c, x, e] of the others, as in _link_carriers. age is the expected T, of size
+    (num, 2). A homozygous carrier has the allele on both, and only matters to the others.
+
+    If there are too many carriers, start from a half for all, and update these several
+    times. Each is updated by summing over the assignments of the carrier and the others
+    it is linked to the most. The rest contribute their expected value.
+    """
+    num = len(is_het)
+    hets = np.flatnonzero(is_het)
+    result = np.full(num, 0.5)
+    expected = np.ones((num, 2))
+    expected[hets] = 0.5
+    index = np.full(num, -1, dtype=np.int64)
+    if len(hets) == 0:
+        return result
+    if len(hets) <= MAX_EXACT:
+        result[hets] = _add_assignments(
+            hets, linked, copied, age, prob_error, expected, index
+        )
+        return result
+    groups = _find_groups(linked, copied, is_het, GROUP_SIZE)
+    for _ in range(NUM_ITERATIONS_GROUPS):
+        for d in hets:
+            members = groups[d][groups[d] >= 0]
+            result[d] = _add_assignments(
+                members, linked, copied, age, prob_error, expected, index
+            )[0]
+        for d in hets:
+            expected[d, 0] = result[d]
+            expected[d, 1] = 1 - result[d]
     return result
 
 
 _phase_site = jit.numba_njit(_phase_site)
 
 
-def _phase_all(copied, offset, age, is_het, first_carrier, prob_error, probability):
+def _phase_all(
+    linked, copied, offset, width, age, is_het, first_carrier, prob_error, probability
+):
     for s in numba.prange(len(first_carrier) - 1):
         start, end = first_carrier[s], first_carrier[s + 1]
         num = end - start
         if num == 0:
             continue
-        block = copied[offset[start] : offset[start] + 4 * num**2]
+        shape = (num, 2, width[start])
+        size = 2 * num * width[start]
         probability[start:end] = _phase_site(
-            block.reshape((num, 2, num, 2)),
+            linked[offset[start] : offset[start] + size].reshape(shape),
+            copied[offset[start] : offset[start] + size].reshape(shape),
             age[start:end],
             is_het[start:end],
             prob_error,
@@ -529,27 +960,36 @@ def _phase_round(S, position, rare, rare_position, settings):
     stay = np.exp(-2 * distance[:, np.newaxis] * TIMES)
     grid = np.arange(position[0] + grid_spacing / 2, position[-1], grid_spacing)
     grid = np.unique(np.searchsorted(position, grid))
+    grid = grid[grid > 0]
     if len(grid) == 0:
-        grid = np.array([len(position) // 2])
+        grid = np.array([(len(position) + 1) // 2])
     packed = _pack(S, grid)
+    order, rank = _sort_haplotypes(S, grid)
 
     # Everything that follows has the carriers in order of variant, and then individual.
     site, individual = np.nonzero(rare)
     is_het = rare[site, individual] == 1
     num_carriers = np.bincount(site, minlength=num_variants)
     first_carrier = np.append(0, np.cumsum(num_carriers))
-    offset = np.append(0, np.cumsum(4 * num_carriers[site]))
+    width = np.minimum(2 * (num_carriers[site] - 1), MAX_LINKED)
+    offset = np.append(0, np.cumsum(2 * width))
     hets = np.flatnonzero(is_het)
     hets = hets[np.argsort(individual[hets], kind="stable")]
     first_het = np.searchsorted(individual[hets], np.arange(num_individuals + 1))
+    block = np.searchsorted(grid, rare_position, side="right")
+    linked = np.zeros(offset[-1], dtype=np.int32)
     copied = np.zeros(offset[-1], dtype=np.float32)
-    times = np.zeros((len(site), 2, len(TIMES)), dtype=np.float32)
+    age = np.zeros((len(site), 2))
+    _link_carriers(rank, block, first_carrier, individual, offset, width, linked)
 
     def run(prior, haplotypes):
+        times = np.zeros((len(haplotypes), len(TIMES)))
         _copy_all(
-            S,
-            stay,
             packed,
+            grid,
+            order,
+            rank,
+            stay,
             num_neighbours,
             prior,
             mu,
@@ -557,28 +997,66 @@ def _phase_round(S, position, rare, rare_position, settings):
             hets,
             first_het,
             rare_position[site],
+            block[site],
             site,
             individual,
             first_carrier,
             offset,
+            width,
+            linked,
             copied,
+            age,
             times,
         )
+        return np.sum(times, axis=0)
 
     prior = np.full(len(TIMES), 1 / len(TIMES))
     has_het = np.repeat(np.diff(first_het) > 0, 2)
     haplotypes = np.random.default_rng(1).permutation(np.flatnonzero(has_het))
     for _ in range(NUM_ITERATIONS_EM):
-        times[:] = 0
-        run(prior, haplotypes[:NUM_HAPLOTYPES_EM])
-        prior = np.sum(times, axis=(0, 1), dtype=float)
+        prior = run(prior, haplotypes[:NUM_HAPLOTYPES_EM])
         prior /= np.sum(prior)
     run(prior, np.sort(haplotypes))
 
     probability = np.zeros(len(site))
-    age = times.astype(float) @ TIMES
-    _phase_all(copied, offset, age, is_het, first_carrier, prob_error, probability)
+    _phase_all(
+        linked,
+        copied,
+        offset,
+        width,
+        age,
+        is_het,
+        first_carrier,
+        prob_error,
+        probability,
+    )
     return site[is_het], individual[is_het], probability[is_het]
+
+
+def _fill_homozygotes(genotypes, haplotypes, sites):
+    """
+    Copy the homozygous and the missing genotypes at the sites given to the haplotypes. At
+    the heterozygotes, these are set to 0.
+
+    Return the number of copies of allele 1, of haplotypes that are not missing, and of
+    heterozygotes at each site.
+    """
+    result = np.zeros((3, len(sites)), dtype=np.int64)
+    for i in numba.prange(len(sites)):
+        j = sites[i]
+        for k in range(genotypes.shape[1]):
+            g = genotypes[j, k]
+            a = core.MISSING if g == core.MISSING else g // 2
+            haplotypes[j, 2 * k] = a
+            haplotypes[j, 2 * k + 1] = a
+            if g != core.MISSING:
+                result[0, i] += g
+                result[1, i] += 2
+                result[2, i] += g == 1
+    return result
+
+
+_fill_homozygotes = jit.numba_njit(_fill_homozygotes, parallel=True)
 
 
 def _is_in_range(array, lowest, highest):
@@ -611,14 +1089,14 @@ def phase_carriers(
     the closest ancestors of its two haplotypes. This is often close to a coin toss, and the
     probabilities say so. See the comments at the top of this module for the model.
 
-    The time taken grows with the square of the number of individuals. It runs in parallel,
-    see numba.set_num_threads.
+    The time taken is roughly proportional to the size of the genotypes. It runs in
+    parallel, see numba.set_num_threads.
 
     :param numpy.ndarray genotypes: Unphased genotypes of size (m, n), as 0, 1, 2, or
         MISSING. They are only used at the sites that are not in the scaffold.
     :param numpy.ndarray scaffold: Phased haplotypes of size (m, 2n), with alleles 0 and 1.
         Haplotypes 2i and 2i + 1 are from individual i. At the sites to phase, all of them
-        must be MISSING. These can have at most 20 heterozygotes each.
+        must be MISSING.
     :param numpy.ndarray genetic_position: Position of each site on the genetic map, in
         centimorgans, in increasing order.
     :param float prob_mutation: Probability that a haplotype differs from the one that it
@@ -651,8 +1129,8 @@ def phase_carriers(
         raise ValueError("Genotypes can only be 0, 1, 2, or MISSING.")
     H = H.astype(np.int8)
     g = g.astype(np.int8, copy=False)
-    is_scaffold = np.all(H != core.MISSING, axis=1)
-    if np.any(H[~is_scaffold] != core.MISSING):
+    is_scaffold = np.min(H, axis=1) != core.MISSING
+    if np.any(np.max(H, axis=1)[~is_scaffold] != core.MISSING):
         raise ValueError("Each site must be either phased or MISSING in everyone.")
     if not np.any(is_scaffold):
         raise ValueError("Scaffold must have at least one site.")
@@ -672,40 +1150,33 @@ def phase_carriers(
         raise ValueError("Number of neighbours and grid spacing must be positive.")
     settings = (prob_mutation, prob_error, num_neighbours, grid_spacing / 100)
 
-    copies = np.sum(H == 1, axis=1)
-    copies_both = np.sum(H != core.MISSING, axis=1)
     to_phase = np.flatnonzero(~is_scaffold)
-    unphased = g[to_phase]
-    copies[to_phase] = np.sum(np.maximum(unphased, 0), axis=1)
-    copies_both[to_phase] = 2 * np.sum(unphased != core.MISSING, axis=1)
+    copies = np.sum(H, axis=1, dtype=np.int64)
+    copies_both = np.full(m, 2 * num_individuals)
+    num_hets = np.zeros(m, dtype=np.int64)
+    # The heterozygotes to phase are filled in below.
+    copies[to_phase], copies_both[to_phase], num_hets[to_phase] = _fill_homozygotes(
+        g, H, to_phase
+    )
     rare_allele = np.where(2 * copies > copies_both, 0, 1).astype(np.int8)
     copies = np.minimum(copies, copies_both - copies)
-    if np.any(np.sum(unphased == 1, axis=1) > MAX_CARRIERS):
-        raise ValueError(
-            f"Sites with over {MAX_CARRIERS} heterozygotes must be in the scaffold."
-        )
-    # Homozygotes and missing genotypes have nothing to phase.
-    H[to_phase, ::2] = np.where(unphased == core.MISSING, core.MISSING, unphased // 2)
-    H[to_phase, 1::2] = H[to_phase, ::2]
 
     result = []
-    is_done = is_scaffold.copy()
-    # Only these have anything to phase.
-    has_het = np.zeros(m, dtype=bool)
-    has_het[to_phase] = np.any(unphased == 1, axis=1)
-    is_done |= ~has_het
+    is_done = is_scaffold | (num_hets == 0)
     for least in min_copies:
         sites = np.flatnonzero(~is_done & (copies >= least))
         if len(sites) == 0:
             continue
+        rare = g[sites]
+        flip = rare_allele[sites] == 0
+        rare[flip] = np.where(rare[flip] == core.MISSING, 0, 2 - rare[flip])
+        np.maximum(rare, 0, out=rare)
         index = np.flatnonzero(is_scaffold)
-        flip = rare_allele[sites, np.newaxis] == 0
-        rare = np.where(flip, 2 - g[sites], g[sites])
-        rare[g[sites] == core.MISSING] = 0
+        S = H[index]
         # Sites phased in the rounds before can have missing genotypes. Take these to be of
         # the common allele.
-        S = H[index]
-        S = np.where(S == core.MISSING, 1 - rare_allele[index, np.newaxis], S)
+        for j in np.flatnonzero(copies_both[index] < 2 * num_individuals):
+            S[j, S[j] == core.MISSING] = 1 - rare_allele[index[j]]
         k, i, p = _phase_round(
             S, position[index], rare, np.searchsorted(index, sites), settings
         )
