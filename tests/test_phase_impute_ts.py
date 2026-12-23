@@ -179,6 +179,42 @@ class TestAgainstPanel:
             assert_same(ts, a, b)
 
 
+class TestScaffold:
+    @pytest.mark.parametrize("seed", [1, 2, 3])
+    def test_same_as_panel(self, seed):
+        ts = get_ts(seed)
+        query, r, mu = get_query(ts, seed)
+        scaffold = np.random.default_rng(seed).random(ts.num_sites) < 0.5
+        kwargs = {"max_rank": None, "scaffold": scaffold}
+        a = lshmm.phase_impute_ts(ts, query, r, mu, tolerance=0, **kwargs)
+        b = lshmm.phase_impute(get_node_panel(ts), query, r, mu, **kwargs)
+        assert_same(ts, a, b)
+
+    def test_absent_variants(self):
+        # Without these in the scaffold, the others have the same phase as they would if
+        # the query was missing there.
+        ts = get_ts(4)
+        tables = ts.dump_tables()
+        tables.sites.clear()
+        tables.mutations.clear()
+        absent = np.arange(ts.num_sites) % 4 == 0
+        for site in ts.sites():
+            tables.sites.append(site)
+            if not absent[site.id]:
+                for mutation in site.mutations:
+                    tables.mutations.append(mutation.replace(parent=tskit.NULL))
+        ts = tables.tree_sequence()
+        query, r, mu = get_query(ts, 1, typed=1)
+        query[0, absent] = 1
+        a = lshmm.phase_impute_ts(ts, query, r, mu, max_rank=None)
+        np.testing.assert_allclose(a.same_phase[absent], 0.5)
+        query[0, absent] = MISSING
+        b = lshmm.phase_impute_ts(ts, query, r, mu, max_rank=None)
+        np.testing.assert_allclose(
+            a.same_phase[~absent], b.same_phase[~absent], atol=1e-6
+        )
+
+
 class TestApproximation:
     @pytest.mark.parametrize("max_rank", [1, 4, 8])
     def test_same_as_panel(self, max_rank):

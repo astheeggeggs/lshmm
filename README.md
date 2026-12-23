@@ -59,3 +59,5 @@ It is approximate, with an error controlled by `max_rank`. Use `max_rank=None` f
 ```python
 result = lshmm.phase_impute_ts(ts, query, prob_recombination, prob_mutation)
 ```
+
+Both phase rare variants relative to a scaffold of other heterozygotes, so that an uncertain phase at one site doesn't affect the rest. By default, only variants that are absent from the reference are left out of the scaffold. Use `scaffold` to choose the sites, for example the common ones. `same_phase` gives the probability of each phase, and is a half where the reference has no information.
