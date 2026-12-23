@@ -24,8 +24,8 @@ Note that there are two special values `NONCOPY` and `MISSING`. `NONCOPY` (or `-
 * Diploid LS HMM
   * Forward-backward algorithm
   * Viterbi algorithm
+  * Joint phasing and imputation of unphased genotypes (`phase_impute`, and `phase_impute_ts` on a tree sequence)
   * Viterbi algorithm using the PBWT
-  * Joint phasing and imputation of unphased genotypes (`phase_impute`)
 
 ### Viterbi algorithm using the PBWT
 `viterbi_pbwt` implements the exact algorithms of [Lunter (2019)](https://doi.org/10.1093/bioinformatics/bty735), whose running time per query depends only weakly on the size of the reference panel. An index of the panel can be built once and used for many queries.
@@ -53,3 +53,9 @@ result.haplotype_probabilities  # Probability of allele 1 on each haplotype.
 ```
 
 It is approximate, with an error controlled by `max_rank`. Use `max_rank=None` for the exact answer. The approach follows the diploid algorithm in [tsls](https://github.com/tskit-dev/tsls).
+
+`phase_impute_ts` takes a [tskit](https://tskit.dev) tree sequence instead of a panel, and copies from the ancestors in its trees as well as the samples. Nodes with almost the same values share them, as in the tree-based haploid algorithm in tskit, so its running time grows slowly with the number of samples.
+
+```python
+result = lshmm.phase_impute_ts(ts, query, prob_recombination, prob_mutation)
+```

@@ -19,6 +19,7 @@ of a tree sequence. Ancestral haplotypes can be given using NONCOPY.
 """
 
 import dataclasses
+import functools
 
 import numpy as np
 
@@ -66,7 +67,7 @@ class PhaseImputeResult:
 
 
 @dataclasses.dataclass
-class _Factors:
+class Factors:
     """
     The matrix P Q^T over pairs of haplotypes. Once a heterozygote has been passed,
     the rows are for the haplotype with allele 0 at the most recent one.
@@ -104,6 +105,94 @@ def _compress_age(P, Q, max_rank):
     return row, col / np.where(mass > 0, mass, 1)
 
 
+def get_compression(name, max_rank):
+    """Check the arguments and return a function to compress P and Q."""
+    if name not in ["svd", "age"]:
+        raise ValueError("Compression must be 'svd' or 'age'.")
+    if max_rank is not None and max_rank < 1:
+        raise ValueError("Maximum rank must be at least 1.")
+    if name == "age" and (max_rank is None or max_rank & (max_rank - 1)):
+        raise ValueError("Maximum rank must be a power of two to compress by age.")
+    function = _compress_svd if name == "svd" else _compress_age
+    return functools.partial(function, max_rank=max_rank)
+
+
+class ZeroLikelihoodError(Exception):
+    pass
+
+
+def observe(f, genotype, h, e, compress, count=None):
+    """
+    Apply the emission at a site and normalise, returning the normalisation factor.
+
+    The alleles of the haplotypes in the panel are h, and the probabilities of
+    a mismatch and a match at the site are e. If count is given, each row of the factors
+    is for that many haplotypes.
+    """
+    copiable = h != core.NONCOPY
+    scale = 1
+    P, Q, is_phased = f.P, f.Q, f.is_phased
+    if genotype == core.MISSING:
+        P = P * copiable[:, np.newaxis]
+        Q = Q * copiable[:, np.newaxis]
+    else:
+        # The haplotype for the rows has allele 0 at a heterozygote.
+        e_p, e_q = [
+            (e[(h == a).astype(int)] * copiable)[:, np.newaxis]
+            for a in (genotype // 2, (genotype + 1) // 2)
+        ]
+        if genotype == 1 and is_phased:
+            P, Q = np.hstack((P, Q)) * e_p, np.hstack((Q, P)) * e_q
+            P, Q = compress(P, Q)
+        else:
+            P = P * e_p
+            Q = Q * e_q
+            if genotype == 1:
+                scale = 2
+                is_phased = True
+    if count is None:
+        count = np.ones(len(P))
+    total = (count @ P) @ (count @ Q)
+    if not total > 0:
+        raise ZeroLikelihoodError()
+    root = np.sqrt(total)
+    return Factors(P / root, Q / root, is_phased), scale * total
+
+
+def same_phase_probability(overlaps):
+    """
+    Return the probability that the typed heterozygotes on either side of a cut have
+    the same phase.
+
+    The overlaps are the products P^T P', P^T Q', Q^T P', and Q^T Q', where P Q^T is for
+    the prefix of the sites, and P' Q'^T for the suffix.
+    """
+    same = max(0, np.sum(overlaps[0] * overlaps[3]))
+    other = max(0, np.sum(overlaps[1] * overlaps[2]))
+    return same / (same + other)
+
+
+def allele_pairs(overlaps, is_phased):
+    """
+    Return the probability of copying each pair of alleles at a missing site.
+    The first allele is on the haplotype with allele 0 at the relative heterozygote.
+
+    For each allele, overlaps has the products over the haplotypes with the allele, as
+    for same_phase_probability. The prefix has had a heterozygote if is_phased.
+    """
+    pairs = np.zeros((2, 2))
+    for x in range(2):
+        for y in range(2):
+            pairs[x, y] = np.sum(overlaps[x][0] * overlaps[y][3])
+            if is_phased:
+                # The heterozygote after the site can be in either phase. Before
+                # the first heterozygote, the site is relative to the one after.
+                pairs[x, y] += np.sum(overlaps[x][1] * overlaps[y][2])
+    # Compressing by singular values can give values just below zero.
+    pairs = np.maximum(pairs, 0)
+    return pairs / np.sum(pairs)
+
+
 class _Smoother:
     def __init__(self, H, g, r, e, max_rank, compression):
         self.H = H
@@ -111,8 +200,7 @@ class _Smoother:
         self.r = r
         self.r_n = r / core.get_num_copiable_entries(H)
         self.e = e
-        self.max_rank = max_rank
-        self.compress = _compress_svd if compression == "svd" else _compress_age
+        self.compress = get_compression(compression, max_rank)
         self.max_rank_used = 1
 
     def transition(self, M, j):
@@ -121,45 +209,24 @@ class _Smoother:
 
     def observe(self, f, j):
         """Apply the emission at site j and normalise, returning the factor."""
-        h = self.H[j]
-        copiable = h != core.NONCOPY
-        scale = 1
-        P, Q, is_phased = f.P, f.Q, f.is_phased
-        if self.g[j] == core.MISSING:
-            P = P * copiable[:, np.newaxis]
-            Q = Q * copiable[:, np.newaxis]
-        else:
-            # The haplotype for the rows has allele 0 at a heterozygote.
-            alleles = (self.g[j] // 2, (self.g[j] + 1) // 2)
-            e_p, e_q = [
-                (self.e[j, (h == a).astype(int)] * copiable)[:, np.newaxis]
-                for a in alleles
-            ]
-            if self.g[j] == 1 and is_phased:
-                P, Q = np.hstack((P, Q)) * e_p, np.hstack((Q, P)) * e_q
-                P, Q = self.compress(P, Q, self.max_rank)
-                self.max_rank_used = max(self.max_rank_used, P.shape[1])
-            else:
-                P = P * e_p
-                Q = Q * e_q
-                if self.g[j] == 1:
-                    scale = 2
-                    is_phased = True
-        total = np.sum(P, axis=0) @ np.sum(Q, axis=0)
-        if not total > 0:
-            raise ValueError(f"The genotypes have zero likelihood at site {j}.")
-        root = np.sqrt(total)
-        return _Factors(P / root, Q / root, is_phased), scale * total
+        try:
+            f, total = observe(f, self.g[j], self.H[j], self.e[j], self.compress)
+        except ZeroLikelihoodError as err:
+            raise ValueError(
+                f"The genotypes have zero likelihood at site {j}."
+            ) from err
+        self.max_rank_used = max(self.max_rank_used, f.P.shape[1])
+        return f, total
 
     def forward_step(self, f, j):
         if j > 0:
-            f = _Factors(self.transition(f.P, j), self.transition(f.Q, j), f.is_phased)
+            f = Factors(self.transition(f.P, j), self.transition(f.Q, j), f.is_phased)
         return self.observe(f, j)
 
     def backward_step(self, b, j):
         """Go from the suffix after site j to the suffix after site j - 1."""
         b, _ = self.observe(b, j)
-        return _Factors(self.transition(b.P, j), self.transition(b.Q, j), b.is_phased)
+        return Factors(self.transition(b.P, j), self.transition(b.Q, j), b.is_phased)
 
     def run(self):
         """
@@ -171,7 +238,7 @@ class _Smoother:
         """
         m, n = self.H.shape
         size = int(np.ceil(np.sqrt(m)))
-        f = _Factors(np.full((n, 1), 1 / n), np.full((n, 1), 1 / n), False)
+        f = Factors(np.full((n, 1), 1 / n), np.full((n, 1), 1 / n), False)
         checkpoints = []
         log_likelihood = 0
         for j in range(m):
@@ -183,7 +250,7 @@ class _Smoother:
         pairs = np.full((m, 2, 2), np.nan)
         same_phase = np.full(m, np.nan)
         next_het = -1
-        b = _Factors(np.ones((n, 1)), np.ones((n, 1)), False)
+        b = Factors(np.ones((n, 1)), np.ones((n, 1)), False)
         for block in range(len(checkpoints) - 1, -1, -1):
             start = block * size
             forward = []
@@ -194,82 +261,27 @@ class _Smoother:
             for j in range(start + len(forward) - 1, start - 1, -1):
                 f = forward.pop()
                 if self.g[j] == core.MISSING:
-                    pairs[j] = self.allele_pairs(f, b, j)
+                    by_allele = [self.overlaps(f, b, self.H[j] == a) for a in range(2)]
+                    pairs[j] = allele_pairs(by_allele, f.is_phased)
                 elif self.g[j] == 1:
                     if next_het != -1:
-                        same_phase[next_het] = self.link(f, b)
+                        same_phase[next_het] = same_phase_probability(
+                            self.overlaps(f, b)
+                        )
                     next_het = j
                 if j > 0:
                     b = self.backward_step(b, j)
         return log_likelihood, pairs, same_phase
 
-    def link(self, f, b):
-        same = max(0, np.sum((f.P.T @ b.P) * (f.Q.T @ b.Q)))
-        other = max(0, np.sum((f.P.T @ b.Q) * (f.Q.T @ b.P)))
-        return same / (same + other)
-
-    def allele_pairs(self, f, b, j):
-        """
-        Return the probability of copying each pair of alleles at a missing site.
-        The first allele is on the haplotype with allele 0 at the relative heterozygote.
-        """
-        PP, PQ, QP, QQ = [], [], [], []
-        for a in range(2):
-            k = self.H[j] == a
-            P, Q, P_b, Q_b = f.P[k], f.Q[k], b.P[k], b.Q[k]
-            PP.append(P.T @ P_b)
-            PQ.append(P.T @ Q_b)
-            QP.append(Q.T @ P_b)
-            QQ.append(Q.T @ Q_b)
-        pairs = np.zeros((2, 2))
-        for x in range(2):
-            for y in range(2):
-                pairs[x, y] = np.sum(PP[x] * QQ[y])
-                if f.is_phased:
-                    # The heterozygote after the site can be in either phase. Before
-                    # the first heterozygote, the site is relative to the one after.
-                    pairs[x, y] += np.sum(PQ[x] * QP[y])
-        # Compressing by singular values can give values just below zero.
-        pairs = np.maximum(pairs, 0)
-        return pairs / np.sum(pairs)
+    def overlaps(self, f, b, keep=slice(None)):
+        """Return the products of the factors over the haplotypes to keep."""
+        P, Q = f.P[keep].T, f.Q[keep].T
+        P_b, Q_b = b.P[keep], b.Q[keep]
+        return P @ P_b, P @ Q_b, Q @ P_b, Q @ Q_b
 
 
-def phase_impute(
-    reference_panel,
-    query,
-    prob_recombination,
-    prob_mutation,
-    *,
-    max_rank=8,
-    compression="svd",
-):
-    """
-    Phase and impute the unphased genotypes of an individual at the same time.
-
-    The model is that of the diploid forwards and backwards algorithms: each haplotype
-    of the query copies from the panel independently. Time and memory per site
-    are linear in the number of haplotypes in the panel.
-
-    :param numpy.ndarray reference_panel: Haplotypes of size (m, n), with alleles 0 and 1,
-        and NONCOPY for the parts of ancestral haplotypes that can't be copied.
-    :param numpy.ndarray query: Genotypes of size (1, m), as 0, 1, 2, or MISSING.
-    :param prob_recombination: Recombination probability, a scalar or an array of size m.
-        The value at the first site is not used.
-    :param prob_mutation: Mutation probability, a scalar or an array of size m.
-    :param int max_rank: Maximum number of components in the forward and backward
-        variables. If None, keep all of them, so that the result is exact up to rounding.
-        This can be slow for a large panel.
-    :param str compression: How to get down to `max_rank`, "svd" or "age".
-        With "age", `max_rank` must be a power of two.
-    :return: The phased and imputed genotypes, and their probabilities.
-    :rtype: PhaseImputeResult
-    """
-    H = np.asarray(reference_panel)
-    if H.ndim != 2 or H.shape[0] == 0:
-        raise ValueError("Reference panel array has incorrect dimensions.")
-    if not np.all(np.isin(H, [0, 1, core.NONCOPY])):
-        raise ValueError("Reference panel can only have alleles 0 and 1, and NONCOPY.")
-    m = H.shape[0]
+def check_query(query, prob_recombination, prob_mutation, m):
+    """Return the genotypes, and the recombination and mutation probabilities by site."""
     query = np.asarray(query)
     if query.shape != (1, m):
         raise ValueError("Query array must be of size (1, number of sites).")
@@ -289,24 +301,15 @@ def phase_impute(
         if not np.all((value >= 0) & (value <= 1)):
             raise ValueError(f"{name} probability must be in [0, 1].")
         probs.append(np.array(np.broadcast_to(value, m)))
-    r, mu = probs
-    if compression not in ["svd", "age"]:
-        raise ValueError("Compression must be 'svd' or 'age'.")
-    if max_rank is not None and max_rank < 1:
-        raise ValueError("Maximum rank must be at least 1.")
-    if compression == "age" and (max_rank is None or max_rank & (max_rank - 1)):
-        raise ValueError("Maximum rank must be a power of two to compress by age.")
+    return g, *probs
 
-    alleles = np.where(g == core.MISSING, core.MISSING, [g // 2, (g + 1) // 2])
-    e = core.get_emission_matrix_haploid(
-        mu=mu,
-        num_sites=m,
-        num_alleles=core.get_num_alleles(H, alleles),
-        scale_mutation_rate=True,
-    )
-    smoother = _Smoother(H, g, r, e, max_rank, compression)
-    log_likelihood, pairs, same_phase = smoother.run()
 
+def make_result(g, log_likelihood, pairs, same_phase, max_rank):
+    """
+    Make a PhaseImputeResult from the genotypes, the probabilities of the pairs of
+    alleles at the missing sites, and of the same phase at the typed heterozygotes.
+    """
+    m = len(g)
     missing = g == core.MISSING
     genotype_probs = np.zeros((m, 3))
     genotype_probs[~missing, g[~missing]] = 1
@@ -349,5 +352,55 @@ def phase_impute(
         haplotypes=haplotypes,
         haplotype_probabilities=haplotype_probs,
         log_likelihood=log_likelihood,
-        max_rank=smoother.max_rank_used,
+        max_rank=max_rank,
     )
+
+
+def phase_impute(
+    reference_panel,
+    query,
+    prob_recombination,
+    prob_mutation,
+    *,
+    max_rank=8,
+    compression="svd",
+):
+    """
+    Phase and impute the unphased genotypes of an individual at the same time.
+
+    The model is that of the diploid forwards and backwards algorithms: each haplotype
+    of the query copies from the panel independently. Time and memory per site
+    are linear in the number of haplotypes in the panel.
+
+    :param numpy.ndarray reference_panel: Haplotypes of size (m, n), with alleles 0 and 1,
+        and NONCOPY for the parts of ancestral haplotypes that can't be copied.
+    :param numpy.ndarray query: Genotypes of size (1, m), as 0, 1, 2, or MISSING.
+    :param prob_recombination: Recombination probability, a scalar or an array of size m.
+        The value at the first site is not used.
+    :param prob_mutation: Mutation probability, a scalar or an array of size m.
+    :param int max_rank: Maximum number of components in the forward and backward
+        variables. If None, keep all of them, so that the result is exact up to rounding.
+        This can be slow for a large panel.
+    :param str compression: How to get down to `max_rank`, "svd" or "age".
+        With "age", `max_rank` must be a power of two.
+    :return: The phased and imputed genotypes, and their probabilities.
+    :rtype: PhaseImputeResult
+    """
+    H = np.asarray(reference_panel)
+    if H.ndim != 2 or H.shape[0] == 0:
+        raise ValueError("Reference panel array has incorrect dimensions.")
+    if not np.all(np.isin(H, [0, 1, core.NONCOPY])):
+        raise ValueError("Reference panel can only have alleles 0 and 1, and NONCOPY.")
+    m = H.shape[0]
+    g, r, mu = check_query(query, prob_recombination, prob_mutation, m)
+    alleles = np.where(g == core.MISSING, core.MISSING, [g // 2, (g + 1) // 2])
+    e = core.get_emission_matrix_haploid(
+        mu=mu,
+        num_sites=m,
+        num_alleles=core.get_num_alleles(H, alleles),
+        scale_mutation_rate=True,
+    )
+    smoother = _Smoother(H, g, r, e, max_rank, compression)
+    log_likelihood, pairs, same_phase = smoother.run()
+
+    return make_result(g, log_likelihood, pairs, same_phase, smoother.max_rank_used)
