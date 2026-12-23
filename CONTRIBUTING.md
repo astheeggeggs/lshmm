@@ -33,6 +33,8 @@ To run tests, use `nox -rs test`
 
 Use [pytest](https://pytest.org/) to run tests.
 
+The tests in `tests/test_vs_threads.py` compare results with [Threads](https://github.com/PalamaraLab/threads). They are skipped unless you first run `tests/threads/build.sh`, which downloads and builds a fixed version of it in `build/`. Threads is licensed under GPL-3.0, so do not add its code to this repository, which is licensed under MIT.
+
 ## Documentation
 
 To build documentation with [Sphinx](https://www.sphinx-doc.org/), use `nox -rs build_docs`.
