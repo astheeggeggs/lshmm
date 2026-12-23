@@ -23,9 +23,21 @@ Note that there are two special values `NONCOPY` and `MISSING`. `NONCOPY` (or `-
 * Diploid LS HMM
   * Forward-backward algorithm
   * Viterbi algorithm
+  * Joint phasing and imputation of unphased genotypes (`phase_impute`)
 
 ### Features
 * Scaling of mutation rate by the number of distinct alleles per site.
 * Non-copiable state in the reference panel (`NONCOPY`).
 * Missing state in the query (`MISSING`).
 * Multiallelic sites (haploid only).
+
+### Joint phasing and imputation
+`phase_impute` takes a reference panel and the unphased genotypes of an individual, with `MISSING` at the sites to impute. It returns genotype probabilities, and phases both the typed and the imputed heterozygotes.
+
+```python
+result = lshmm.phase_impute(reference_panel, query, prob_recombination, prob_mutation)
+result.haplotypes  # Phased genotypes at every site.
+result.haplotype_probabilities  # Probability of allele 1 on each haplotype.
+```
+
+It is approximate, with an error controlled by `max_rank`. Use `max_rank=None` for the exact answer. The approach follows the diploid algorithm in [tsls](https://github.com/tskit-dev/tsls).

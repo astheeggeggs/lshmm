@@ -1,0 +1,229 @@
+"""Test joint phasing and imputation against a sum over phases with the haploid HMM."""
+
+import itertools
+
+import msprime
+import numpy as np
+import pytest
+
+import lshmm
+import lshmm.core as core
+
+MISSING = core.MISSING
+
+
+def get_example(seed, num_hets, with_noncopy=False, num_haps=8, num_sites=14):
+    """Copy two mosaics of a random panel, keeping the given number of heterozygotes."""
+    rng = np.random.default_rng(seed)
+    H = rng.integers(0, 2, size=(num_sites, num_haps)).astype(np.int8)
+    H[:, :2] = [0, 1]  # Two alleles at every site.
+    if with_noncopy:
+        H[:5, -1] = core.NONCOPY
+        H[9:, -2] = core.NONCOPY
+        H[4:8, -3] = core.NONCOPY
+    query = rng.choice([0, 2, MISSING, MISSING], size=num_sites)
+    query[rng.choice(num_sites, num_hets, replace=False)] = 1
+    r = rng.uniform(0.01, 0.4, size=num_sites)
+    r[0] = 0
+    mu = rng.uniform(0.001, 0.1, size=num_sites)
+    return H, query[np.newaxis].astype(np.int8), r, mu
+
+
+def sum_over_phases(H, query, r, mu):
+    """
+    Return the log likelihood, the probabilities of the genotypes, and the probability that
+    allele 1 is on the same haplotype as at the relative heterozygote, by running
+    the haploid algorithms for every phase of the typed heterozygotes.
+    """
+    g = query[0]
+    m = len(g)
+    hets = np.flatnonzero(g == 1)
+    total = 0
+    pairs = np.zeros((m, 2, 2))
+    same = np.zeros(m)
+    for bits in itertools.product([0, 1], repeat=len(hets)):
+        h = np.array([g // 2, g // 2])
+        h[:, g == MISSING] = MISSING
+        h[0, hets] = bits
+        h[1, hets] = 1 - np.array(bits, dtype=int)
+        weight = 1
+        p = []
+        for x in h.astype(np.int8)[:, np.newaxis]:
+            F, c, ll = lshmm.forwards(
+                H, x, 1, r, prob_mutation=mu, scale_mutation_rate=True
+            )
+            B = lshmm.backwards(
+                H, x, 1, c, r, prob_mutation=mu, scale_mutation_rate=True
+            )
+            weight *= 10**ll
+            p.append(np.sum(F * B * (H == 1), axis=1) / np.sum(F * B, axis=1))
+        total += weight
+        for j in range(m):
+            ref = 0
+            if len(hets) > 0:
+                ref = h[0, max([k for k in hets if k < j], default=hets[0])]
+            # Put the haplotype with allele 0 at the relative heterozygote first.
+            x, y = (p[1][j], p[0][j]) if ref == 1 else (p[0][j], p[1][j])
+            pairs[j] += weight * np.outer([1 - x, x], [1 - y, y])
+            if g[j] == 1:
+                same[j] += weight * (h[0, j] == ref)
+    pairs /= total
+    het = pairs[:, 0, 1] + pairs[:, 1, 0]
+    gp = np.column_stack((pairs[:, 0, 0], het, pairs[:, 1, 1]))
+    gp[g != MISSING] = np.eye(3)[g[g != MISSING]]
+    same = np.where(g == 1, same / total, pairs[:, 0, 1] / het)
+    if len(hets) > 0:
+        same[(g != MISSING) & (g != 1)] = np.nan
+        same[hets[0]] = np.nan
+    else:
+        same[:] = np.nan
+    return np.log10(total), gp, same
+
+
+@pytest.mark.filterwarnings("ignore:Rescaling")
+class TestAgainstSumOverPhases:
+    def verify(self, H, query, r, mu, **kwargs):
+        ll, gp, same = sum_over_phases(H, query, r, mu)
+        result = lshmm.phase_impute(H, query, r, mu, **kwargs)
+        np.testing.assert_allclose(result.log_likelihood, ll, atol=1e-10)
+        np.testing.assert_allclose(result.genotype_probabilities, gp, atol=1e-10)
+        np.testing.assert_allclose(result.same_phase, same, atol=1e-9)
+        return result
+
+    @pytest.mark.parametrize("with_noncopy", [False, True])
+    @pytest.mark.parametrize("num_hets", [0, 1, 2, 3, 6])
+    @pytest.mark.parametrize("seed", [1, 2])
+    def test_exact(self, seed, num_hets, with_noncopy):
+        example = get_example(seed, num_hets, with_noncopy)
+        self.verify(*example, max_rank=None)
+
+    @pytest.mark.parametrize("compression", ["svd", "age"])
+    @pytest.mark.parametrize("max_rank", [1, 2, 4])
+    def test_exact_with_few_hets(self, max_rank, compression):
+        # Neither direction has more components than this.
+        num_hets = max_rank.bit_length()
+        example = get_example(3, num_hets, with_noncopy=True)
+        result = self.verify(*example, max_rank=max_rank, compression=compression)
+        assert result.max_rank <= max_rank
+
+    def test_no_missing(self):
+        H, query, r, mu = get_example(4, 5)
+        query[query == MISSING] = 0
+        self.verify(H, query, r, mu, max_rank=None)
+
+    def test_all_missing(self):
+        H, query, r, mu = get_example(5, 0)
+        query[:] = MISSING
+        self.verify(H, query, r, mu)
+
+    def test_one_site(self):
+        H = np.array([[0, 1, 1]])
+        for g in [0, 1, 2, MISSING]:
+            self.verify(H, np.array([[g]]), np.zeros(1), np.full(1, 0.1))
+
+    @pytest.mark.parametrize("with_noncopy", [False, True])
+    def test_same_likelihood_as_forwards(self, with_noncopy):
+        H, query, r, mu = get_example(6, 7, with_noncopy)
+        _, _, ll = lshmm.forwards(H, query, 2, r, prob_mutation=mu)
+        result = lshmm.phase_impute(H, query, r, mu, max_rank=None)
+        np.testing.assert_allclose(result.log_likelihood, ll)
+
+
+class TestHaplotypes:
+    @pytest.mark.parametrize("num_hets", [0, 1, 2, 6])
+    @pytest.mark.parametrize("seed", range(5))
+    def test_consistent(self, seed, num_hets):
+        H, query, r, mu = get_example(seed, num_hets)
+        result = lshmm.phase_impute(H, query, r, mu)
+        g = query[0]
+        h = result.haplotypes
+        typed = g != MISSING
+        gp = result.genotype_probabilities
+        np.testing.assert_array_equal(np.sum(h, axis=0)[typed], g[typed])
+        np.testing.assert_array_equal(np.sum(h, axis=0), np.argmax(gp, axis=1))
+        p = result.haplotype_probabilities
+        np.testing.assert_allclose(np.sum(p, axis=0), result.dosage)
+        np.testing.assert_array_equal(p[:, typed], h[:, typed])
+        assert np.all((p >= 0) & (p <= 1 + 1e-12))
+        hets = np.flatnonzero(g == 1)
+        if num_hets == 0:
+            assert np.all(np.isnan(result.same_phase))
+            return
+        np.testing.assert_array_equal(h[:, hets[0]], [0, 1])
+        for j in np.flatnonzero(np.sum(h, axis=0) == 1):
+            if j != hets[0]:
+                ref = max([k for k in hets if k < j], default=hets[0])
+                assert (h[0, j] == h[0, ref]) == (result.same_phase[j] >= 0.5)
+
+    def test_copied_haplotypes_are_recovered(self):
+        # Without mutation, an individual made of two members of the panel is
+        # phased and imputed exactly.
+        ts = msprime.sim_ancestry(
+            20,
+            sequence_length=1e5,
+            recombination_rate=1e-8,
+            population_size=1e4,
+            random_seed=1,
+        )
+        ts = msprime.sim_mutations(ts, rate=2e-8, random_seed=1, model="binary")
+        H = ts.genotype_matrix().astype(np.int8)
+        truth = H[:, [3, 17]].T
+        query = np.sum(truth, axis=0)[np.newaxis].astype(np.int8)
+        query[0, ::3] = MISSING
+        result = lshmm.phase_impute(H, query, 1e-6, 1e-8)
+        first = np.flatnonzero(query[0] == 1)[0]
+        if truth[0, first] == 1:
+            truth = truth[::-1]
+        np.testing.assert_array_equal(result.haplotypes, truth)
+
+
+class TestCompression:
+    @pytest.mark.parametrize("compression", ["svd", "age"])
+    def test_error_goes_down_with_rank(self, compression):
+        H, query, r, mu = get_example(7, 20, num_haps=20, num_sites=40)
+        exact = lshmm.phase_impute(H, query, r, mu, max_rank=None)
+        errors = []
+        for max_rank in [1, 4, 16]:
+            result = lshmm.phase_impute(
+                H, query, r, mu, max_rank=max_rank, compression=compression
+            )
+            assert result.max_rank == max_rank
+            errors.append(
+                np.nanmax(np.abs(result.same_phase - exact.same_phase))
+                + abs(result.log_likelihood - exact.log_likelihood)
+            )
+        assert errors[0] > errors[1] > errors[2]
+        assert errors[2] < 0.01
+
+
+class TestBadInputs:
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"reference_panel": np.array([0, 1])},
+            {"reference_panel": np.array([[0, 2], [0, 1]])},
+            {"query": np.array([0, 1])},
+            {"query": np.array([[0, 3]])},
+            {"prob_recombination": [0.1]},
+            {"prob_recombination": 1.1},
+            {"prob_mutation": -0.1},
+            {"max_rank": 0},
+            {"compression": "other"},
+            {"compression": "age", "max_rank": 3},
+            {"compression": "age", "max_rank": None},
+        ],
+    )
+    def test_bad_input(self, changes):
+        kwargs = {
+            "reference_panel": np.array([[0, 1], [0, 1]]),
+            "query": np.array([[0, 1]]),
+            "prob_recombination": 0.1,
+            "prob_mutation": 0.1,
+        }
+        with pytest.raises(ValueError):
+            lshmm.phase_impute(**{**kwargs, **changes})
+
+    def test_impossible(self):
+        H = np.array([[0, 0], [0, 1]])
+        with pytest.raises(ValueError, match="zero likelihood"):
+            lshmm.phase_impute(H, np.array([[2, 0]]), 0.1, 0)
