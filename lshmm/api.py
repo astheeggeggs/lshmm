@@ -361,8 +361,9 @@ def viterbi_pbwt(
     scale_mutation_rate=None,
 ):
     """
-    Run the Viterbi algorithm of Lunter (2019) on haploid or diploid genotype data,
-    using the positional Burrows-Wheeler transform (PBWT) of the reference panel.
+    Run the Viterbi algorithm on haploid or diploid genotype data, using the positional
+    Burrows-Wheeler transform (PBWT) of the reference panel. This is based on
+    Lunter (2019), but the recombination probability can vary by site.
 
     This is an exact algorithm. It returns the same kind of output as `viterbi`, but its
     running time per query depends only weakly on the number of reference haplotypes.
@@ -370,9 +371,6 @@ def viterbi_pbwt(
     as the reference panel.
 
     There are restrictions that `viterbi` does not have:
-        * The recombination probability must be the same at all sites (except the first,
-          where it is ignored), because the algorithm relies on being able to postpone
-          a recombination at no cost. The mutation probability can vary by site.
         * A mismatch must not be more likely than a match at any site.
         * The reference panel cannot have NONCOPY values.
 
@@ -380,15 +378,16 @@ def viterbi_pbwt(
     prob_recombination / n in each of the two paths, as in the haploid case.
 
     Sites that are MISSING in the query are allowed, but many of them in a row can make
-    this slow. If so, leave them out of the reference panel and query. This does not change
-    the best paths at the other sites.
+    this slow. If so, leave them out of the reference panel and query, and set the
+    recombination probability between the remaining sites accordingly.
 
     There can be many best paths, so the path can differ from that returned by `viterbi`.
 
     :param numpy.ndarray/PBWT reference_panel: Reference haplotypes, or an index of them.
     :param numpy.ndarray query: A query (a haplotype or a sequence of allelic dosages).
     :param int ploidy: Ploidy (only 1 or 2 are supported).
-    :param float/numpy.ndarray prob_recombination: Recombination probability.
+    :param float/numpy.ndarray prob_recombination: Recombination probability between each
+        site and the one before. The first value of an array is ignored.
     :param float/numpy.ndarray prob_mutation: Mutation probability.
     :param bool scale_mutation_rate: Scale mutation rate or not.
     :return: Best path (or pair of paths, as rows), and its log-likelihood (base 10).
@@ -417,13 +416,8 @@ def viterbi_pbwt(
     )
 
     r = np.zeros(m) + prob_recombination
-    if np.any(r[1:] != r[1:2]):
-        err_msg = (
-            "Recombination probability must be the same at all sites when using PBWT."
-        )
-        raise ValueError(err_msg)
-    r = r[1] if m > 1 else 0.0
-    if not 0 <= r <= 1:
+    r[0] = 0.0
+    if not np.all((r >= 0) & (r <= 1)):
         raise ValueError("Recombination probability must be between 0 and 1.")
 
     # Get the probabilities of a match and a mismatch (per unit of dosage) at each site.
@@ -469,7 +463,7 @@ def viterbi_pbwt(
         )
 
     # The log-likelihood of a path having no recombinations or mismatches.
-    log_lik = ploidy * ((m - 1) * np.log10(prob_stay) - np.log10(n))
+    log_lik = ploidy * (np.sum(np.log10(prob_stay)) - np.log10(n))
     log_lik += np.sum(np.log10(prob_match[query != core.MISSING]))
 
     return best_path, log_lik - score
