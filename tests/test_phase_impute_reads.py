@@ -141,6 +141,68 @@ def test_genotypes_match_phase_impute(seed):
     )
 
 
+@pytest.mark.parametrize("seed", range(6))
+def test_scaffold_matches_brute_force(seed):
+    H, fragments, r, mu = get_example(seed)
+    rng = np.random.default_rng(seed)
+    scaffold = np.full((2, len(H)), core.MISSING, dtype=np.int8)
+    scaffold[:, [1, 4]] = rng.integers(0, 2, size=(2, 2))
+    scaffold[:, 5] = [0, 1]
+    W = lshmm.scaffold_tables(scaffold)
+    ll, genotype_probs, tables, haplotype_probs = brute_force(
+        H, fragments, r, mu, PAIRS, site_likelihoods=W
+    )
+    result = lshmm.phase_impute_reads(
+        H, fragments, r, mu, pairs=PAIRS, scaffold=scaffold, **EXACT
+    )
+    assert np.isclose(result.log_likelihood, ll, rtol=0, atol=1e-10)
+    assert np.allclose(
+        result.genotype_probabilities, genotype_probs, rtol=0, atol=1e-10
+    )
+    assert np.allclose(
+        result.haplotype_probabilities, haplotype_probs, rtol=0, atol=1e-10
+    )
+    assert np.allclose(
+        result.haplotype_probabilities[:, [1, 4, 5]], scaffold[:, [1, 4, 5]], atol=1e-12
+    )
+    for pair in PAIRS:
+        assert np.allclose(
+            result.pair_probabilities[pair], tables[pair], rtol=0, atol=1e-10
+        )
+
+
+def test_scaffold_phases_rare_variants_in_different_exons():
+    # Sites 0 and 3 are on an array and phased. Sites 1 and 4 are variants which
+    # the panel lacks, each seen on fragments with the scaffold site beside it.
+    H = np.array([[0, 1, 0, 1], [0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 1, 0], [0, 0, 0, 0]])
+    scaffold = np.full((2, 5), core.MISSING, dtype=np.int8)
+    scaffold[:, 0] = [1, 0]
+    scaffold[:, 3] = [0, 1]
+    e = 0.01
+    ref, alt = [1 - e, e], [e, 1 - e]
+    fragments = []
+    for _ in range(5):
+        # Allele 1 at site 1 is with allele 1 at site 0: the first haplotype.
+        fragments += [([0, 1], [alt, alt]), ([0, 1], [ref, ref])]
+        # Allele 1 at site 4 is with allele 1 at site 3: the second haplotype.
+        fragments += [([3, 4], [alt, alt]), ([3, 4], [ref, ref])]
+    result = lshmm.phase_impute_reads(
+        H, fragments, 0.05, 1e-3, pairs=[(1, 4), (0, 1), (0, 3)], scaffold=scaffold
+    )
+    first, second = result.haplotype_probabilities
+    assert first[1] > 0.99 and second[1] < 0.01
+    assert first[4] < 0.01 and second[4] > 0.99
+    on_first = result.alt_on_first_probability()
+    assert on_first[1] > 0.99 and on_first[4] < 0.01
+    # The two rare variants are on different copies.
+    assert result.trans_probability(1, 4) > 0.99
+    # Pairs with a scaffold site, where most pairs of alleles are impossible.
+    assert result.trans_probability(0, 1) < 0.01
+    assert np.isclose(result.pair_probabilities[(0, 3)][1, 0, 0, 1], 1)
+    with pytest.raises(ValueError, match="Scaffold"):
+        lshmm.phase_impute_reads(H, fragments, 0.05, 1e-3, scaffold=scaffold[:, :3])
+
+
 def test_reads_phase_a_variant_absent_from_panel():
     # Site 1 is not in the panel. Fragments tie its allele 1 to allele 1 at site 0 or 2.
     H = np.array([[0, 1, 0, 1], [0, 0, 0, 0], [0, 0, 1, 1]], dtype=np.int8)

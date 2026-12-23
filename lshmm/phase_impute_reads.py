@@ -315,6 +315,8 @@ class _Smoother:
             return out
 
         def prune(items):
+            if not items:
+                return items
             w = np.nan_to_num(masses(items))
             order = np.argsort(-w)
             if self.beam is not None:
