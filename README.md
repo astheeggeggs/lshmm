@@ -28,14 +28,14 @@ Note that there are two special values `NONCOPY` and `MISSING`. `NONCOPY` (or `-
   * Viterbi algorithm using the PBWT
 
 ### Viterbi algorithm using the PBWT
-`viterbi_pbwt` implements the exact algorithms of [Lunter (2019)](https://doi.org/10.1093/bioinformatics/bty735), whose running time per query depends only weakly on the size of the reference panel. An index of the panel can be built once and used for many queries.
+`viterbi_pbwt` is an exact algorithm based on [Lunter (2019)](https://doi.org/10.1093/bioinformatics/bty735), whose running time per query depends only weakly on the size of the reference panel. An index of the panel can be built once and used for many queries.
 
 ```python
 index = lshmm.PBWT(reference_panel)
 path, log_lik = lshmm.viterbi_pbwt(index, query, ploidy=2, prob_recombination=1e-3, prob_mutation=1e-4)
 ```
 
-The recombination probability must be the same at all sites, and `NONCOPY` is not supported. The mutation probability can vary by site.
+Unlike the published algorithm, the recombination probability can vary by site, such as when using a recombination map. The mutation probability can also vary by site. `NONCOPY` is not supported.
 
 ### Features
 * Scaling of mutation rate by the number of distinct alleles per site.

@@ -42,13 +42,15 @@ def get_emissions_dip(H, query, mu):
 def get_best_log_lik_dip(H, query, r, mu):
     """
     Return the log-likelihood of the best pair of paths, independently of the package,
-    where each path recombines to any given haplotype with probability r / n.
+    where each path recombines to any given haplotype with probability r / n, and r is
+    an array with a value for each site.
     """
     m, n = H.shape
     log_e = np.log10(get_emissions_dip(H, query, mu))
-    log_t = np.log10((1 - r) * np.eye(n) + r / n)
     V = log_e[0] - 2 * np.log10(n)
     for i in range(1, m):
+        with np.errstate(divide="ignore"):
+            log_t = np.log10((1 - r[i]) * np.eye(n) + r[i] / n)
         V = np.max(log_t[:, :, None] + V[:, None, :], axis=0)  # First path.
         V = np.max(log_t[:, None, :] + V.T[:, :, None], axis=0).T  # Second path.
         V += log_e[i]
@@ -63,8 +65,26 @@ def get_path_log_lik_dip(H, query, paths, r, mu):
         log_lik += np.log10(emissions[i, paths[0][i], paths[1][i]])
         if i > 0:
             for path in paths:
-                log_lik += np.log10((path[i] == path[i - 1]) * (1 - r) + r / n)
+                log_lik += np.log10((path[i] == path[i - 1]) * (1 - r[i]) + r[i] / n)
     return log_lik
+
+
+def get_varying_rates(rng, m, kind):
+    """Return an array of recombination probabilities that vary a lot between sites."""
+    if kind == "uniform":
+        r = rng.random(m)
+    elif kind == "log_uniform":
+        r = 10 ** (-7 * rng.random(m))
+    elif kind == "hotspots":
+        r = np.where(rng.random(m) < 0.15, 0.5, 1e-4)
+    else:
+        assert kind == "extreme"
+        r = rng.choice([0, 1e-6, 0.01, 0.5, 0.999, 1], size=m)
+    r[0] = 0
+    return r
+
+
+VARYING_RATES = ["uniform", "log_uniform", "hotspots", "extreme"]
 
 
 class TestPBWT:
@@ -101,7 +121,6 @@ class TestPBWT:
 @pytest.mark.filterwarnings("ignore::UserWarning")
 class TestViterbiPBWTHaploid(lsbase.ViterbiAlgorithmBase):
     def verify(self, ts, scale_mutation_rate):
-        num_examples = 0
         for _, _, H, query, _, r, mu in self.get_examples_pars(
             ts,
             ploidy=1,
@@ -109,8 +128,6 @@ class TestViterbiPBWTHaploid(lsbase.ViterbiAlgorithmBase):
             include_ancestors=False,
             include_extreme_rates=True,
         ):
-            if not np.all(r[1:] == r[1]):
-                continue
             pars = {
                 "query": query,
                 "ploidy": 1,
@@ -122,8 +139,6 @@ class TestViterbiPBWTHaploid(lsbase.ViterbiAlgorithmBase):
             path, ll = ls.viterbi_pbwt(H, **pars)
             self.assertAllClose(ll, ll_expected)
             self.assertAllClose(ls.path_loglik(H, path=path, **pars), ll)
-            num_examples += 1
-        assert num_examples > 0
 
     @pytest.mark.parametrize("scale_mutation_rate", [True, False])
     def test_ts_simple_n10_no_recomb(self, scale_mutation_rate):
@@ -145,7 +160,7 @@ class TestViterbiPBWTHaploid(lsbase.ViterbiAlgorithmBase):
     def test_ts_multiallelic(self, scale_mutation_rate):
         self.verify(self.get_ts_multiallelic(8), scale_mutation_rate)
 
-    @pytest.mark.parametrize("r", [1e-4, 0.05, 0.5])
+    @pytest.mark.parametrize("r", [1e-4, 0.05, 0.5] + VARYING_RATES)
     @pytest.mark.parametrize("num_alleles", [2, 3])
     def test_random_mosaics(self, r, num_alleles):
         rng = np.random.default_rng(42)
@@ -159,7 +174,11 @@ class TestViterbiPBWTHaploid(lsbase.ViterbiAlgorithmBase):
             pars = {
                 "query": query.reshape(1, m),
                 "ploidy": 1,
-                "prob_recombination": np.append([0], np.full(m - 1, r)),
+                "prob_recombination": (
+                    get_varying_rates(rng, m, r)
+                    if isinstance(r, str)
+                    else np.append([0], np.full(m - 1, r))
+                ),
                 "prob_mutation": rng.random(m) * 0.2 + 1e-6,
                 "scale_mutation_rate": True,
             }
@@ -180,7 +199,7 @@ class TestViterbiPBWTDiploid(lsbase.ViterbiAlgorithmBase):
         pars = {
             "query": query.reshape(1, m),
             "ploidy": 2,
-            "prob_recombination": np.append([0], np.full(m - 1, r)),
+            "prob_recombination": r,
             "prob_mutation": mu,
             "scale_mutation_rate": False,
         }
@@ -200,11 +219,11 @@ class TestViterbiPBWTDiploid(lsbase.ViterbiAlgorithmBase):
                 include_ancestors=False,
                 include_extreme_rates=True,
             ):
-                if mu is not None and np.all(r[1:] == r[1]):
-                    self.verify(H, query[0], r[1], mu)
+                if mu is not None:
+                    self.verify(H, query[0], r, mu)
 
     # With r = 0.5, recombining twice is often better than a homozygous mismatch.
-    @pytest.mark.parametrize("r", [1e-4, 0.05, 0.5, 1.0])
+    @pytest.mark.parametrize("r", [1e-4, 0.05, 0.5, 1.0] + VARYING_RATES)
     @pytest.mark.parametrize("prob_missing", [0.0, 0.2])
     def test_random_mosaics(self, r, prob_missing):
         rng = np.random.default_rng(42)
@@ -217,7 +236,11 @@ class TestViterbiPBWTDiploid(lsbase.ViterbiAlgorithmBase):
             is_random = rng.random(m) < 0.2
             query[is_random] = rng.integers(0, 3, size=np.sum(is_random))
             query[rng.random(m) < prob_missing] = core.MISSING
-            self.verify(H, query, r, rng.random(m) * 0.4 + 1e-6)
+            if isinstance(r, str):
+                rates = get_varying_rates(rng, m, r)
+            else:
+                rates = np.append([0], np.full(m - 1, r))
+            self.verify(H, query, rates, rng.random(m) * 0.4 + 1e-6)
 
 
 class TestPenalties:
@@ -227,7 +250,7 @@ class TestPenalties:
         # The best score is that of a state added by recombining.
         index = ls.PBWT(np.array([[0, 1], [1, 0]]))
         path, score, _ = vp.viterbi_hap(
-            index.ranks, index.order, np.array([0, 0]), np.array([3.0, 3.0]), 1.0
+            index.ranks, index.order, np.array([0, 0]), np.full(2, 3.0), np.full(2, 1.0)
         )
         assert score == 1
         np.testing.assert_array_equal(path, [0, 1])
@@ -235,10 +258,24 @@ class TestPenalties:
     def test_diploid_double_recombination(self):
         index = ls.PBWT(np.array([[0, 1], [1, 0]]))
         paths, score, _ = vp.viterbi_dip(
-            index.ranks, index.order, np.array([0, 0]), np.array([3.0, 3.0]), 1.0
+            index.ranks, index.order, np.array([0, 0]), np.full(2, 3.0), np.full(2, 1.0)
         )
         assert score == 2
         np.testing.assert_array_equal(paths, [[0, 1], [0, 1]])
+
+    @pytest.mark.parametrize("ploidy", [1, 2])
+    def test_recombination_not_postponed(self, ploidy):
+        # The haplotype matching the last two sites does not match the first. Paths are
+        # traced from the last site, so the only cheap recombination is reached while
+        # the best state still matches. Waiting for the mismatch costs more.
+        index = ls.PBWT(np.array([[0, 1], [0, 0], [0, 1]]))
+        query = np.array([1, 0, 0]) * ploidy
+        mu = np.full(3, 10.0)
+        rho = np.array([0.0, 5.0, 1.0])
+        viterbi = vp.viterbi_hap if ploidy == 1 else vp.viterbi_dip
+        paths, score, _ = viterbi(index.ranks, index.order, query, mu, rho)
+        assert score == ploidy
+        np.testing.assert_array_equal(np.atleast_2d(paths), [[1, 1, 0]] * ploidy)
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -254,11 +291,10 @@ class TestViterbiPBWTInputs:
         np.testing.assert_array_equal(path_1, path_2)
         assert ll_1 == ll_2
 
-    @pytest.mark.parametrize("ploidy", [1, 2])
-    def test_varying_recombination(self, ploidy):
-        r = np.array([0, 0.1, 0.2, 0.1])
-        with pytest.raises(ValueError, match="same at all sites"):
-            ls.viterbi_pbwt(self.H, self.query, ploidy, r)
+    @pytest.mark.parametrize("r", [-0.1, 1.1])
+    def test_bad_recombination(self, r):
+        with pytest.raises(ValueError, match="between 0 and 1"):
+            ls.viterbi_pbwt(self.H, self.query, 1, np.array([0, 0.1, r, 0.1]))
 
     def test_high_mutation(self):
         with pytest.raises(ValueError, match="too high"):
