@@ -167,6 +167,23 @@ def check_genotype_matrix(genotype_matrix, num_sample_haps):
 
 @jit.numba_njit
 def get_num_copiable_entries(ref_panel):
+    """
+    Return the number of haplotypes that can be copied from at each site.
+
+    The reference panel is either an array of haplotypes of size (m, n)
+    or an array of genotypes of size (m, n, n), where:
+        m = number of sites.
+        n = number of haplotypes in the reference panel.
+
+    In both cases haplotypes are counted, not pairs of haplotypes, because each
+    of the two haplotypes of a diploid query recombines independently, choosing
+    uniformly among the haplotypes. A haplotype is NONCOPY at a site if and only if
+    its entry on the diagonal of the genotype matrix at the site is NONCOPY.
+
+    :param numpy.ndarray ref_panel: An array of reference haplotypes or genotypes.
+    :return: Number of copiable haplotypes at each site.
+    :rtype: numpy.ndarray
+    """
     if ref_panel.ndim not in [2, 3]:
         err_msg = "Reference panel array has incorrect dimensions."
         raise ValueError(err_msg)
@@ -179,7 +196,7 @@ def get_num_copiable_entries(ref_panel):
         num_sites = ref_panel.shape[0]
         num_copiable_entries = np.zeros(num_sites, dtype=np.int32)
         for i in range(num_sites):
-            num_copiable_entries[i] = np.sum(ref_panel[i, :, :] != NONCOPY)
+            num_copiable_entries[i] = np.sum(np.diag(ref_panel[i, :, :]) != NONCOPY)
     if not np.all(num_copiable_entries > 0):
         err_msg = "Number of copiable entries must be > 0 at all sites."
         raise ValueError(err_msg)
