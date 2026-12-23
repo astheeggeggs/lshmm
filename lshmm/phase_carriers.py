@@ -123,17 +123,22 @@ class PhaseCarriersResult:
             p = np.where(keys[k] == key, self.probability[k], p)
         return p
 
-    def trans_probability(self, individual, site_1, site_2):
+    def trans_probability(self, individual, site_1, site_2, switches=None):
         """
         Return the probability that an individual has the rare alleles at two heterozygous
         sites on different haplotypes. The arguments can be arrays, for many pairs.
 
         This takes the phases at the two sites to be independent given the scaffold, unless
-        reads connect them.
+        reads connect them. The scaffold is taken as known, which makes the probabilities
+        too certain for sites that are far apart. To allow for errors in it, give the result
+        of scaffold_switches.
         """
         p = self.first_haplotype_probability(individual, site_1)
         q = self.first_haplotype_probability(individual, site_2)
         result = p * (1 - q) + q * (1 - p)
+        if switches is not None:
+            s = switches.switch_probability(individual, site_1, site_2)
+            result = result * (1 - s) + (1 - result) * s
         if len(self.pair_probability) > 0:
             m, num_individuals = len(self.haplotypes), self.haplotypes.shape[1] // 2
             shape = (num_individuals, m, m)
