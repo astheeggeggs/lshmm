@@ -508,7 +508,7 @@ class _TreeSmoother:
                 state.count,
             )
         except ZeroLikelihoodError as err:
-            raise ValueError(
+            raise ZeroLikelihoodError(
                 f"The genotypes have zero likelihood at site {j}."
             ) from err
         self.max_rank_used = max(self.max_rank_used, f.P.shape[1])
@@ -602,7 +602,7 @@ def phase_impute_ts(
     prob_mutation,
     *,
     scaffold=None,
-    max_rank=8,
+    max_rank=32,
     tolerance=1e-8,
 ):
     """
@@ -627,7 +627,8 @@ def phase_impute_ts(
     :param numpy.ndarray scaffold: Whether to use each site in the scaffold, as for
         :func:`phase_impute`. By default, the sites with both alleles in the tree.
     :param int max_rank: Maximum number of components in the forward and backward
-        variables, keeping the largest singular values. If None, keep all of them.
+        variables, keeping the largest singular values, as for :func:`phase_impute`.
+        If None, keep all of them.
     :param float tolerance: A node takes the values of the closest ancestor that has
         values stored, when they differ by at most this fraction of the average over
         nodes. A larger tolerance is faster. If 0, only equal values are shared.
@@ -641,8 +642,14 @@ def phase_impute_ts(
     if not tolerance >= 0:
         raise ValueError("Tolerance must be at least 0.")
     g, r, mu = check_query(query, prob_recombination, prob_mutation, ts.num_sites)
-    smoother = _TreeSmoother(_Sites(ts), g, scaffold, r, mu, max_rank, tolerance)
-    log_likelihood, pairs, same_phase = smoother.run()
+    sites = _Sites(ts)
+    try:
+        smoother = _TreeSmoother(sites, g, scaffold, r, mu, max_rank, tolerance)
+        log_likelihood, pairs, same_phase = smoother.run()
+    except ZeroLikelihoodError:
+        # This can be the error of the approximations.
+        smoother = _TreeSmoother(sites, g, scaffold, r, mu, None, 0)
+        log_likelihood, pairs, same_phase = smoother.run()
     return make_result(
         g,
         smoother.is_scaffold,

@@ -219,6 +219,109 @@ class TestScaffold:
             lshmm.phase_impute(*get_example(1, 4), scaffold=scaffold)
 
 
+class TestUnphased:
+    def run_dense(self, W, g, r, mu, scaffold):
+        """
+        Run the HMM over pairs of haplotypes and the two phases relative to the scaffold,
+        where W has the probability of allele 1. Return the log likelihood, and the
+        probability of genotypes and phase, by fixing the alleles at one site.
+        """
+        m, n = W.shape
+        T = [(1 - x) * np.eye(n) + x / n for x in r]
+
+        def emission(j, a):
+            return W[j] * (1 - mu[j] if a == 1 else mu[j]) + (1 - W[j]) * (
+                1 - mu[j] if a == 0 else mu[j]
+            )
+
+        hets = np.flatnonzero((g == 1) & scaffold)
+
+        def total(phases, site=None, alleles=None):
+            G = np.full((n, n), 1 / n**2)
+            for j in range(m):
+                G = T[j].T @ G @ T[j] if j > 0 else G
+                if j == site and g[j] == MISSING:
+                    # The allele that is copied, without mutation.
+                    x, y = [W[j] if a == 1 else 1 - W[j] for a in alleles]
+                    G = G * np.outer(x, y)
+                elif g[j] == MISSING:
+                    continue
+                elif g[j] != 1:
+                    G = G * np.outer(emission(j, g[j] // 2), emission(j, g[j] // 2))
+                elif j in phases or j == site:
+                    x, y = phases[j] if j in phases else alleles
+                    G = G * np.outer(emission(j, x), emission(j, y))
+                else:
+                    E = np.outer(emission(j, 0), emission(j, 1))
+                    G = G * (E + E.T)
+            return np.sum(G)
+
+        options = [
+            dict(zip(hets, x))
+            for x in itertools.product([(0, 1), (1, 0)], repeat=len(hets))
+        ]
+        gp = np.eye(3)[np.maximum(g, 0)]
+        same = np.full(m, np.nan)
+        for j in range(m):
+            before = [k for k in hets if k < j]
+            ref = before[-1] if before else hets[0]
+            if j in hets and j != hets[0]:
+                p = [total(x) for x in options]
+                k = [x[j] == x[ref] for x in options]
+                same[j] = np.sum(np.array(p)[k]) / np.sum(p)
+            elif j not in hets and g[j] in [1, MISSING]:
+                p = np.zeros((2, 2))
+                for x in options:
+                    for a in itertools.product([0, 1], repeat=2):
+                        if g[j] == MISSING or a[0] != a[1]:
+                            # Put the haplotype with allele 0 at the reference first.
+                            b = a if x[ref] == (0, 1) else a[::-1]
+                            p[b] += total(x, j, a)
+                p /= np.sum(p)
+                same[j] = p[0, 1] / (p[0, 1] + p[1, 0])
+                if g[j] == MISSING:
+                    gp[j] = [p[0, 0], p[0, 1] + p[1, 0], p[1, 1]]
+        return np.log10(sum(total(x) for x in options)), gp, same
+
+    @pytest.mark.parametrize("fraction", [0, 0.5, 1])
+    @pytest.mark.parametrize("seed", [1, 2, 3])
+    def test_exact(self, seed, fraction):
+        H, query, r, mu = get_example(seed, 5, num_haps=6, num_sites=9)
+        rng = np.random.default_rng(seed)
+        unphased = rng.random(len(H)) < fraction
+        scaffold = np.zeros(len(H), dtype=bool)
+        scaffold[np.flatnonzero(query[0] == 1)[[1, 3]]] = True
+        W = H.astype(float)
+        W[unphased] = np.repeat(np.mean(H.reshape(len(H), -1, 2), axis=2), 2, axis=1)[
+            unphased
+        ]
+        ll, gp, same = self.run_dense(W, query[0], r, mu, scaffold)
+        result = lshmm.phase_impute(
+            H, query, r, mu, scaffold=scaffold, unphased=unphased, max_rank=None
+        )
+        np.testing.assert_allclose(result.log_likelihood, ll, atol=1e-10)
+        np.testing.assert_allclose(result.genotype_probabilities, gp, atol=1e-10)
+        np.testing.assert_allclose(result.same_phase, same, atol=1e-9)
+
+    def test_swapped_alleles(self):
+        H, query, r, mu = get_example(4, 5)
+        unphased = np.arange(len(H)) % 2 == 0
+        a = lshmm.phase_impute(H, query, r, mu, unphased=unphased)
+        H[unphased] = H[unphased].reshape(-1, 4, 2)[:, :, ::-1].reshape(-1, 8)
+        b = lshmm.phase_impute(H, query, r, mu, unphased=unphased)
+        np.testing.assert_allclose(a.same_phase, b.same_phase)
+
+    @pytest.mark.parametrize("unphased", [[True], np.ones(14, dtype=int)])
+    def test_bad_unphased(self, unphased):
+        with pytest.raises(ValueError, match="Unphased"):
+            lshmm.phase_impute(*get_example(1, 4), unphased=unphased)
+
+    def test_odd_number_of_haplotypes(self):
+        example = get_example(1, 4, num_haps=7)
+        with pytest.raises(ValueError, match="two haplotypes"):
+            lshmm.phase_impute(*example, unphased=np.ones(14, dtype=bool))
+
+
 class TestCompression:
     @pytest.mark.parametrize("compression", ["svd", "age"])
     def test_error_goes_down_with_rank(self, compression):
@@ -236,6 +339,24 @@ class TestCompression:
             )
         assert errors[0] > errors[1] > errors[2]
         assert errors[2] < 0.01
+
+
+class TestLostLikelihood:
+    @pytest.mark.parametrize("seed", range(20))
+    def test_exact_instead(self, seed):
+        # With only two components, the error can be more than the probability of a
+        # heterozygote for a rare allele.
+        rng = np.random.default_rng(seed)
+        H = rng.integers(0, 2, size=(30, 20)).astype(np.int8)
+        H[::3] = 0
+        H[np.arange(0, 30, 3), rng.integers(0, 20, size=10)] = 1
+        query = np.ones((1, 30), dtype=np.int8)
+        result = lshmm.phase_impute(H, query, 1e-3, 1e-5, max_rank=2)
+        assert np.isfinite(result.log_likelihood)
+        assert np.all(np.isfinite(result.same_phase[1:]))
+        if result.max_rank > 2:
+            exact = lshmm.phase_impute(H, query, 1e-3, 1e-5, max_rank=None)
+            np.testing.assert_array_equal(result.same_phase, exact.same_phase)
 
 
 class TestBadInputs:

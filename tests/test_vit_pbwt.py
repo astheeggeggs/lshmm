@@ -92,19 +92,79 @@ class TestPBWT:
     def test_groups(self, num_alleles):
         rng = np.random.default_rng(42)
         H = rng.integers(0, num_alleles, size=(6, 20))
-        index = ls.PBWT(H)
+        index = ls.PBWT(H, order_step=2)
         # Look up the haplotypes matching each haplotype from any site to any later site.
         for j in range(H.shape[1]):
             for last in range(H.shape[0]):
                 start, end = 0, H.shape[1]
                 for i in range(last, -1, -1):
                     a = np.searchsorted(index.alleles, H[i, j])
-                    start = pbwt.extend(index.ranks, i, a, start)
-                    end = pbwt.extend(index.ranks, i, a, end)
+                    start_run = pbwt.find_run(index.runs, i, start)
+                    end_run = pbwt.find_run(index.runs, i, end)
+                    start = pbwt.extend(index.runs, start_run, a, start)
+                    end = pbwt.extend(index.runs, end_run, a, end)
                     is_match = np.all(H[i : last + 1].T == H[i : last + 1, j], axis=1)
                     np.testing.assert_array_equal(
-                        np.sort(index.order[i, start:end]), np.flatnonzero(is_match)
+                        np.sort(
+                            [
+                                pbwt.get_haplotype(index.runs, i, k)
+                                for k in range(start, end)
+                            ]
+                        ),
+                        np.flatnonzero(is_match),
                     )
+
+    @pytest.mark.parametrize("alleles", [[0], [1], [0, 1], [0, 2, 3], [0, 1, 2, 3, 4]])
+    @pytest.mark.parametrize("n", [1, 2, 50])
+    @pytest.mark.parametrize("order_step", [1, 3, 7, 100])
+    def test_against_sorting(self, alleles, n, order_step):
+        # Compare every lookup with the orders and columns obtained by sorting.
+        # With many haplotypes and few sites, the arrays of runs have to be made larger.
+        rng = np.random.default_rng(42)
+        m = 15
+        H = rng.choice(alleles, size=(m, n))
+        H[4:8] = H[4]  # Columns having few runs.
+        index = ls.PBWT(H, order_step=order_step)
+        assert set(alleles) <= set(index.alleles) or n < 50
+        for i in range(m):
+            order = np.lexsort(H[i:][::-1])
+            next_order = np.lexsort(H[i + 1 :][::-1]) if i < m - 1 else np.arange(n)
+            np.testing.assert_array_equal(
+                [pbwt.get_haplotype(index.runs, i, k) for k in range(n)], order
+            )
+            column = H[i, next_order]
+            run_alleles, lengths = index.get_runs(i)
+            assert np.all(run_alleles[1:] != run_alleles[:-1])
+            np.testing.assert_array_equal(
+                np.repeat(index.alleles[run_alleles], lengths), column
+            )
+            for a, allele in enumerate(index.alleles):
+                num_smaller = np.sum(H[i] < allele)
+                for k in range(n + 1):
+                    r = pbwt.find_run(index.runs, i, k)
+                    expected = num_smaller + np.sum(column[:k] == allele)
+                    assert pbwt.extend(index.runs, r, a, k) == expected
+
+    def test_bad_order_step(self):
+        with pytest.raises(ValueError, match="must be positive"):
+            ls.PBWT(np.array([[0, 1]]), order_step=0)
+
+    @pytest.mark.parametrize("ploidy", [1, 2])
+    def test_size_with_repeated_haplotypes(self, ploidy):
+        # The size of the runs depends on the distinct haplotypes, not on their number,
+        # and the best score is unaffected by recombining within a copy.
+        rng = np.random.default_rng(42)
+        H = rng.integers(0, 2, size=(300, 4))
+        index_1 = ls.PBWT(np.repeat(H, 10, axis=1))
+        index_2 = ls.PBWT(np.repeat(H, 1000, axis=1))
+        assert len(index_1.runs.start) == len(index_2.runs.start)
+        query = rng.integers(0, ploidy + 1, size=300)
+        viterbi = vp.viterbi_hap if ploidy == 1 else vp.viterbi_dip
+        mu, rho = np.full(300, 3.0), np.full(300, 5.0)
+        paths, score, _ = viterbi(index_1.runs, query, mu, rho)
+        paths_2, score_2, _ = viterbi(index_2.runs, query, mu, rho)
+        assert score == score_2
+        np.testing.assert_array_equal(paths // 10, paths_2 // 1000)
 
     def test_distinct_alleles(self):
         H = np.array([[0, 0, 0], [5, 3, 5], [3, 3, 3], [5, 0, 3]])
@@ -250,7 +310,7 @@ class TestPenalties:
         # The best score is that of a state added by recombining.
         index = ls.PBWT(np.array([[0, 1], [1, 0]]))
         path, score, _ = vp.viterbi_hap(
-            index.ranks, index.order, np.array([0, 0]), np.full(2, 3.0), np.full(2, 1.0)
+            index.runs, np.array([0, 0]), np.full(2, 3.0), np.full(2, 1.0)
         )
         assert score == 1
         np.testing.assert_array_equal(path, [0, 1])
@@ -258,7 +318,7 @@ class TestPenalties:
     def test_diploid_double_recombination(self):
         index = ls.PBWT(np.array([[0, 1], [1, 0]]))
         paths, score, _ = vp.viterbi_dip(
-            index.ranks, index.order, np.array([0, 0]), np.full(2, 3.0), np.full(2, 1.0)
+            index.runs, np.array([0, 0]), np.full(2, 3.0), np.full(2, 1.0)
         )
         assert score == 2
         np.testing.assert_array_equal(paths, [[0, 1], [0, 1]])
@@ -273,7 +333,7 @@ class TestPenalties:
         mu = np.full(3, 10.0)
         rho = np.array([0.0, 5.0, 1.0])
         viterbi = vp.viterbi_hap if ploidy == 1 else vp.viterbi_dip
-        paths, score, _ = viterbi(index.ranks, index.order, query, mu, rho)
+        paths, score, _ = viterbi(index.runs, query, mu, rho)
         assert score == ploidy
         np.testing.assert_array_equal(np.atleast_2d(paths), [[1, 1, 0]] * ploidy)
 
