@@ -105,4 +105,4 @@ result.trans_probability(individual, site_1, site_2)  # Rare alleles on differen
 
 The model also has the age of the common ancestor of each pair of haplotypes. It uses this to phase variants with a single carrier, whose mutation is more likely to be on the longer branch. Most of these calls remain uncertain, and their probabilities say so.
 
-The scaffold must have every variant with over 20 heterozygotes. Only biallelic sites and unrelated individuals are supported.
+It is made for cohorts of thousands of individuals: the longest matches to each haplotype are found with a PBWT, and it only copies from each where they match. Variants with any number of carriers can be phased, but those with a frequency of 1% or more are better left in the scaffold, phased by a method for common variants. Only biallelic sites and unrelated individuals are supported.

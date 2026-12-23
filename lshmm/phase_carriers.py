@@ -25,11 +25,11 @@ from each other. This takes three steps.
    where c is the probability of copying a haplotype that has the allele under the
    assignment, and a(h) is the expected T of h as a fraction of the sum of those of h and o.
    The probability of each phase is found by summing over all assignments. With many
-   carriers, this is done in groups of those most likely to copy from each other. The first term
-   is for a carrier that does not share the allele with the others, such as one with an error
-   in the genotype. It has the allele on a haplotype with probability proportional to the
-   length of its branch, because that is where a mutation could be. This is also what
-   phases a variant with only one carrier.
+   carriers, this is done in groups of those most likely to copy from each other. The
+   first term is for a carrier that does not share the allele with the others, such as
+   one with an error in the genotype. It has the allele on a haplotype with probability
+   proportional to the length of its branch, because that is where a mutation could be.
+   This is also what phases a variant with only one carrier.
 
 3. Rounds. Variants with more carriers are phased first, and then added to the scaffold.
 """
