@@ -82,10 +82,20 @@ result.genotype_probabilities
 result.trans_probability(10, 14)  # Allele 1 is on different haplotypes at the two sites.
 ```
 
-`fragments_from_alignments` reads the fragments from a sorted and indexed BAM or CRAM file, given the positions and alleles of the sites. It needs [pysam](https://pysam.readthedocs.io), and takes single nucleotide variants only. Where the two reads of a pair overlap, a base is counted once. Base qualities are used as given, and near indels they overstate the evidence, which gives false heterozygotes: adjust them first with `samtools calmd -Ar`.
+`fragments_from_alignments` reads the fragments from a sorted and indexed BAM or CRAM file, given the positions and alleles of the sites. It needs [pysam](https://pysam.readthedocs.io). Where the two reads of a pair overlap, a base is counted once. Base qualities are used as given, and near indels they overstate the evidence, which gives false heterozygotes: adjust them first with `samtools calmd -Ar`.
 
 ```python
 fragments = lshmm.fragments_from_alignments("sample.bam", "chr20", positions, alleles)
+```
+
+Indels are written as in VCF, and need the reference sequence as an indexed FASTA file. Each read is realigned to every allele, and used if it extends at least 5 bases beyond the indel, and any repeat it is in, on both sides. A site with more than two alleles is given as several with the same position, one for each alternative allele, as `bcftools norm -m -` writes them.
+
+```python
+positions = [1000, 1000, 1200]
+alleles = [("CA", "C"), ("C", "CA"), ("G", "T")]
+fragments = lshmm.fragments_from_alignments(
+    "sample.bam", "chr20", positions, alleles, reference="reference.fa"
+)
 ```
 
 For exomes, pass phased array genotypes of the same individual as `scaffold`, of size (2, m) with `MISSING` at the other sites. `haplotype_probabilities` then gives the phase of every site relative to the scaffold. The phase of the scaffold is taken as certain unless `scaffold_switch_error` gives the probability that it is wrong between one heterozygous site and the next. Set it if the scaffold was phased statistically, or the phase probabilities will be too confident. With it set, ask for the phase of a variant relative to the nearest heterozygous scaffold site with `pairs`, as only the first such site fixes which haplotype is which.
@@ -115,7 +125,7 @@ fragments = [
 result = lshmm.phase_carriers(genotypes, scaffold, genetic_position, fragments=fragments)
 ```
 
-The evidence from reads is combined with that from the other carriers, for all of them together. `trans_probability` also takes account of reads that connect the two sites directly. Individuals without reads can have `None`.
+The evidence from reads is combined with that from the other carriers, for all of them together. `trans_probability` also takes account of reads that connect the two sites directly. Individuals without reads can have `None`. Indels and split multiallelic sites can be included, with `reference` as above.
 
 The scaffold has errors too, and each switch in its phase between two variants changes whether they are on the same haplotype. `scaffold_switches` estimates how likely these are at each heterozygote, which makes the probabilities for pairs of variants more reliable.
 

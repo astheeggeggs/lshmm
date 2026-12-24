@@ -137,8 +137,12 @@ def test_open_file_and_bad_inputs(bam):
     assert lshmm.fragments_from_alignments(bam, "chr1", [], []) == []
     with pytest.raises(ValueError, match="increasing"):
         lshmm.fragments_from_alignments(bam, "chr1", [10, 5], ALLELES[:2])
-    with pytest.raises(ValueError, match="two different bases"):
+    with pytest.raises(ValueError, match="two different sequences"):
+        lshmm.fragments_from_alignments(bam, "chr1", [5], [("A", "<DEL>")])
+    with pytest.raises(ValueError, match="need the reference"):
         lshmm.fragments_from_alignments(bam, "chr1", [5], [("A", "AT")])
+    with pytest.raises(ValueError, match="same alleles twice"):
+        lshmm.fragments_from_alignments(bam, "chr1", [5, 5], [("A", "T")] * 2)
     with pytest.raises(ValueError, match="pair of alleles"):
         lshmm.fragments_from_alignments(bam, "chr1", [5, 10], ALLELES[:1])
 
@@ -177,3 +181,184 @@ def test_overlapping_reads_of_a_pair_count_once(tmp_path):
     e = 10**-3
     assert sites.tolist() == [0, 2]
     assert np.allclose(lik, [[e / 3, 1 - e]] * 2)
+
+
+def test_multiallelic_single_bases(bam):
+    # Position 10 has the alternative alleles T and A, and position 20 has A and C.
+    fragments, names = lshmm.fragments_from_alignments(
+        bam,
+        "chr1",
+        [10, 10, 20, 20],
+        [("C", "A"), ("C", "T"), ("T", "A"), ("T", "C")],
+        return_names=True,
+    )
+    by_name = dict(zip(names, fragments))
+    e = 10**-3
+    zero, one = [1 - e, e / 3], [e / 3, 1 - e]
+    sites, lik = by_name["pair"]  # Has T at position 10.
+    assert sites.tolist() == [0, 1]
+    assert np.allclose(lik, [zero, one])
+    sites, lik = by_name["deletion"]  # Has A at position 20.
+    assert sites.tolist() == [2, 3]
+    assert np.allclose(lik, [one, zero])
+    sites, lik = by_name["third"]  # Has C at position 20.
+    assert sites.tolist() == [2, 3]
+    assert np.allclose(lik, [zero, one])
+
+
+# Position 21 is C, 22 to 27 are A, and 50 is C.
+INDEL_REFERENCE = (
+    "GATTCGCATGTCCGTAGTGCC" + "AAAAAA" + "GTCTGACGGTCATGCTTGACTG" + "CATCGGTTACGCTAG"
+)
+
+
+def write_indel_files(tmp_path, reads):
+    """
+    Write a FASTA file and a BAM file. Each read is its name, start from 0, sequence and
+    CIGAR string, and optionally other arguments of make_read.
+    """
+    fasta = str(tmp_path / "reference.fa")
+    with open(fasta, "w") as file:
+        file.write(f">chr1\n{INDEL_REFERENCE}\n")
+    pysam.faidx(fasta)
+    length = len(INDEL_REFERENCE)
+    header = pysam.AlignmentHeader.from_dict(
+        {
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [{"SN": "chr1", "LN": length}],
+        }
+    )
+    path = str(tmp_path / "indels.bam")
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        for name, start, sequence, cigar, *other in sorted(reads, key=lambda x: x[1]):
+            out.write(make_read(header, name, start, sequence, cigar, *other))
+    pysam.index(path)
+    return path, fasta
+
+
+def best_alleles(path, fasta, positions, alleles, **kwargs):
+    """Return the site and the most likely allele at each site of each fragment, by name."""
+    fragments, names = lshmm.fragments_from_alignments(
+        path, "chr1", positions, alleles, reference=fasta, return_names=True, **kwargs
+    )
+    return {
+        name: dict(zip(sites.tolist(), np.argmax(lik, axis=1).tolist()))
+        for name, (sites, lik) in zip(names, fragments)
+    }
+
+
+R = INDEL_REFERENCE
+
+
+def test_indels(tmp_path):
+    deleted = R[5:21] + R[22:55]  # One A fewer.
+    reads = [
+        ("reference", 5, R[5:55], "50M"),
+        ("deletion", 5, deleted, "16M1D33M"),
+        # The same molecule, with the gap at the other end of the repeat.
+        ("deletion_right", 5, deleted, "21M1D28M"),
+        # Aligned with mismatches in place of a gap.
+        ("no_gap", 5, deleted, "49M"),
+        ("insertion", 5, R[5:21] + "A" + R[21:55], "16M1I34M"),
+        ("mutated", 5, mutate(R[5:55], 5, {50: "T"}), "50M"),
+        # These don't reach far enough on one side of the repeat.
+        ("starts_within", 23, R[23:55], "32M"),
+        ("ends_within", 5, R[5:29], "24M"),
+    ]
+    path, fasta = write_indel_files(tmp_path, reads)
+    positions = [21, 21, 50]
+    alleles = [("CA", "C"), ("C", "CA"), ("C", "T")]
+    result = best_alleles(path, fasta, positions, alleles)
+    assert result["reference"] == {0: 0, 1: 0, 2: 0}
+    assert result["deletion"] == {0: 1, 1: 0, 2: 0}
+    assert result["deletion_right"] == {0: 1, 1: 0, 2: 0}
+    assert result["no_gap"][0] == 1 and result["no_gap"][1] == 0
+    assert result["insertion"] == {0: 0, 1: 1, 2: 0}
+    assert result["starts_within"] == {2: 0}
+    assert "ends_within" not in result
+    # An open file, which is not closed.
+    with pysam.FastaFile(fasta) as file:
+        assert best_alleles(path, file, positions, alleles) == result
+        assert not file.closed
+
+
+def test_indel_likelihoods(tmp_path):
+    reads = [("reference", 5, R[5:55], "50M")]
+    path, fasta = write_indel_files(tmp_path, reads)
+    # Not in a repeat, and then in a repeat, where gaps are more often errors.
+    ((sites, lik),) = lshmm.fragments_from_alignments(
+        path, "chr1", [21, 40], [("CA", "C"), ("TG", "T")], reference=fasta
+    )
+    assert sites.tolist() == [0, 1]
+    assert np.all(lik >= 1e-3) and np.allclose(lik[:, 0], 1)
+    assert lik[0, 1] > lik[1, 1]
+    with pytest.raises(ValueError, match="not the reference"):
+        lshmm.fragments_from_alignments(
+            path, "chr1", [21], [("GA", "G")], reference=fasta
+        )
+
+
+def test_indel_read_by_both_of_a_pair(tmp_path):
+    deleted = R[5:21] + R[22:55]
+    first, second = 0x1 | 0x40, 0x1 | 0x80
+    reads = [
+        ("same", 5, deleted, "16M1D33M", first),
+        ("same", 5, deleted, "16M1D33M", second),
+        ("differ", 5, deleted, "16M1D33M", first),
+        ("differ", 5, R[5:55], "50M", second),
+        ("once", 5, deleted, "16M1D33M"),
+    ]
+    path, fasta = write_indel_files(tmp_path, reads)
+    fragments, names = lshmm.fragments_from_alignments(
+        path, "chr1", [21], [("CA", "C")], reference=fasta, return_names=True
+    )
+    assert sorted(names) == ["once", "same"]
+    assert np.allclose(fragments[0][1], fragments[1][1])
+
+
+def test_base_alignment_quality_is_undone(tmp_path):
+    header = pysam.AlignmentHeader.from_dict(
+        {"SQ": [{"SN": "chr1", "LN": len(INDEL_REFERENCE)}]}
+    )
+    plain = make_read(header, "plain", 5, R[5:55], "50M", quality=30)
+    adjusted = make_read(header, "adjusted", 5, R[5:55], "50M", quality=2)
+    adjusted.set_tag("ZQ", chr(64 + 28) * 50)
+    _, fasta = write_indel_files(tmp_path, [])
+    path = str(tmp_path / "adjusted.bam")
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        out.write(plain)
+        out.write(adjusted)
+    pysam.index(path)
+    (_, a), (_, b) = lshmm.fragments_from_alignments(
+        path, "chr1", [21], [("CA", "C")], reference=fasta
+    )
+    np.testing.assert_allclose(a, b)
+
+
+def test_two_alternative_alleles_are_in_trans(tmp_path):
+    # An individual with a deletion on one haplotype and an insertion on the other.
+    reads = [("a", 5, R[5:21] + R[22:55], "16M1D33M")]
+    reads.append(("b", 5, R[5:21] + "A" + R[21:55], "16M1I34M"))
+    path, fasta = write_indel_files(tmp_path, reads)
+    result = lshmm.het_fragments_from_alignments(
+        path,
+        "chr1",
+        [21, 21, 21, 50],
+        [("CA", "C"), ("C", "CA"), ("C", "CAA"), ("C", "T")],
+        np.array([1, 1, 0, 1]),
+        reference=fasta,
+    )
+    np.testing.assert_array_equal(result.start, [0, 3, 6])
+    np.testing.assert_array_equal(result.site, [0, 1, 3, 0, 1, 3])
+    x = result.log_ratio.reshape(2, 3)
+    np.testing.assert_array_equal(np.sign(x), [[1, -1, -1], [-1, 1, -1]])
+    # The two sites share one observation, so together they say no more than one site would.
+    alone = lshmm.het_fragments_from_alignments(
+        path,
+        "chr1",
+        [21, 50],
+        [("CA", "C"), ("C", "T")],
+        np.array([1, 1]),
+        reference=fasta,
+    )
+    assert 0 < x[0, 0] <= alone.log_ratio[0]

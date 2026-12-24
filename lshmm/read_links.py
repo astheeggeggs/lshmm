@@ -80,10 +80,15 @@ def het_fragments_from_alignments(
     Read the fragments of an individual that cover two or more of its heterozygotes from a
     BAM or CRAM file, for phase_carriers.
 
+    Sites with more than two alleles are split, as in fragments_from_alignments. Someone with
+    two alternative alleles is a heterozygote at two sites with the same position. What a read
+    says about these is one observation, so it is shared between them.
+
     :param numpy.ndarray positions: The positions of all the sites, counting from 1.
     :param alleles: Alleles 0 and 1 of each site.
     :param numpy.ndarray genotypes: The genotype of the individual at each site.
-    :param kwargs: The other arguments are those of fragments_from_alignments.
+    :param kwargs: The other arguments are those of fragments_from_alignments. Indels need
+        `reference`.
     :rtype: HetFragments
     """
     genotypes = np.asarray(genotypes)
@@ -98,6 +103,12 @@ def het_fragments_from_alignments(
         **kwargs,
     )
     result = het_fragments(fragments, np.ones(len(hets)))
+    fragment = np.repeat(np.arange(len(result.start) - 1), np.diff(result.start))
+    position = np.asarray(positions)[hets][result.site]
+    _, which, count = np.unique(
+        np.stack([fragment, position]), axis=1, return_inverse=True, return_counts=True
+    )
+    result.log_ratio /= count[which.ravel()].astype(np.float32)
     result.site = hets[result.site].astype(np.int32)
     return result
 
