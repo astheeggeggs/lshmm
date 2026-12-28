@@ -204,16 +204,39 @@ def get_num_copiable_entries(ref_panel):
 
 
 def get_num_alleles(ref_panel, query):
+    """
+    Return the number of distinct alleles at each site in a reference panel and query.
+
+    The sites are on the first axis of the reference panel and the second axis of
+    the query. The entries on all the other axes are counted.
+
+    Note that MISSING and NONCOPY values are excluded from the counts,
+    and that all the NaN values at a site are counted as one allele.
+
+    :param numpy.ndarray ref_panel: An array of reference haplotypes.
+    :param numpy.ndarray query: An array of query haplotypes.
+    :return: An array of counts of distinct alleles at each site.
+    :rtype: numpy.ndarray
+    """
     num_sites = ref_panel.shape[0]
     if ref_panel.shape[0] != query.shape[1]:
         err_msg = "Number of sites in the reference panel and query do not match."
         raise ValueError(err_msg)
-    allele_lists = []
-    for i in range(num_sites):
-        all_alleles = np.append(ref_panel[i, :], query[:, i])
-        allele_lists.append(all_alleles)
-    num_alleles = check_alleles(allele_lists, num_sites)
-    return num_alleles
+    # Indexing two axes raises an error if the reference panel has only one.
+    ref_alleles = np.asarray(ref_panel)[:, :].reshape(num_sites, -1)
+    query_alleles = np.swapaxes(np.asarray(query), 0, 1).reshape(num_sites, -1)
+    alleles = np.concatenate([ref_alleles, query_alleles], axis=1)
+    # After sorting, an allele is new if it differs from the one before it.
+    alleles.sort(axis=1)
+    is_same = alleles[:, 1:] == alleles[:, :-1]
+    if alleles.dtype.kind in "fcmM":
+        # NaN (and NaT) values are sorted to the end, but do not equal each other.
+        is_same |= np.isnan(alleles[:, 1:]) & np.isnan(alleles[:, :-1])
+    is_counted = (alleles != MISSING) & (alleles != NONCOPY)
+    is_counted[:, 1:] &= ~is_same
+    num_alleles = np.sum(is_counted, axis=1)
+    # Unlike astype, NumPy 2 raises an error if a count in a list does not fit.
+    return np.array(num_alleles.tolist(), dtype=np.int8)
 
 
 def check_alleles(alleles, num_sites):
